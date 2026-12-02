@@ -415,6 +415,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
+   v6.3 (02/12) Cintrage : lecture d'un plan PDF vectoriel (3 vues, axe en traits mixtes) en plus du STEP — coordonnées cartésiennes des intersections, rayons, LRA comparée à celle du plan
    v6.2 (02/12) Cintrage : tubes carrés / rectangulaires (plans + congés + tores), extrémités coupées en biais, section dans le devis et l'Excel
    v6.1 (30/11) Cintrage : tubes de gros diamètre en une seule surface spline (ex. Ø45) lus correctement (fenêtres de mesure adaptées au diamètre)
    v6.0 (26/11) Cintrage : devis (programme, prise en charge, matière en barres, débit, cintrage, nettoyage, marge) + export CSV
@@ -427,7 +428,7 @@ let currentTab = 'inventaire';
    v5.2 (19/11) STEP : nombre de plis calculé (plis distincts, pièces cumulées) et affiché dans les résultats
    v5.1 (19/11) STEP à plusieurs pièces (sélection ou somme), épaisseur lue sur la face opposée, K par défaut 0,35 validé sur un plan CATIA
    v5.0 (19/11) Nouvel onglet Cintrage « Tube cintré (STEP) » (viewer 3D, points d'intersection, LRA, export Excel) ; Découpe laser : lecture STEP de tôle pliée avec calcul du développé (facteur K) */
-const APP_VERSION = '6.2';
+const APP_VERSION = '6.3';
 const APP_VERSION_DATE = '02/12/2026';
 
 /* ---------------------------------------------------------
@@ -2800,6 +2801,150 @@ function cintDevisCsv(dv, raw){
   return [cols.map(esc).join(';')].concat(rows.map(r=>r.map(esc).join(';'))).join('\r\n');
 }
 
+/* ---- CINTRAGE : lecture d'un plan PDF vectoriel de tube cintré (3 vues orthogonales, axe en traits mixtes) ----
+   Dans chaque vue, l'axe du tube est tracé en traits mixtes : un tracé par droite et par cintre (arc, ou trait si le cintre
+   est vu par la tranche). On enchaîne ces tracés ; les nœuds sont les points de tangence. Les mêmes nœuds se retrouvent dans
+   les 3 vues (face/côté partagent la cote Z, face/dessus la cote X) : on reconstitue ainsi l'axe en 3D, puis les sommets
+   (intersections des droites) et les rayons ; la LRA est calculée par cintrageMetrics comme pour un STEP. */
+function tpDist(a,b){ return Math.hypot(a[0]-b[0], a[1]-b[1]); }
+function tpPieceKind(pts){
+  const a = pts[0], b = pts[pts.length-1], L = tpDist(a,b);
+  if(pts.length<=2) return { kind:'line' };
+  let dev = 0; pts.forEach(p=>{ const d = Math.abs((b[0]-a[0])*(a[1]-p[1]) - (a[0]-p[0])*(b[1]-a[1]))/(L||1); if(d>dev) dev = d; });
+  if(dev < 0.04) return { kind:'line' };
+  return { kind:'arc' };
+}
+function tpChains(dashed){
+  const TOL = 0.35, n = dashed.length, par = dashed.map((_,i)=>i);
+  const find = i=>{ while(par[i]!==i){ par[i]=par[par[i]]; i=par[i]; } return i; };
+  const ends = dashed.map(p=>[p[0], p[p.length-1]]);
+  for(let i=0;i<n;i++) for(let j=i+1;j<n;j++){ let c = false; for(const a of ends[i]) for(const b of ends[j]) if(tpDist(a,b)<TOL) c = true; if(c){ const a = find(i), b = find(j); if(a!==b) par[a] = b; } }
+  const comps = new Map(); dashed.forEach((p,i)=>{ const r = find(i); if(!comps.has(r)) comps.set(r,[]); comps.get(r).push(i); });
+  const chains = [];
+  comps.forEach(idxs=>{
+    if(idxs.length<5) return;
+    const nodes = []; const nid = p=>{ for(let k=0;k<nodes.length;k++) if(tpDist(nodes[k],p)<TOL) return k; nodes.push(p); return nodes.length-1; };
+    let edges = idxs.map(i=>{ const p = dashed[i]; return { a:nid(p[0]), b:nid(p[p.length-1]), pts:p, ...tpPieceKind(p) }; }).filter(e=>e.a!==e.b);
+    const seen = new Set(); edges = edges.filter(e=>{ const k = Math.min(e.a,e.b)+'-'+Math.max(e.a,e.b); if(seen.has(k)) return false; seen.add(k); return true; });
+    const adj = nodes.map(()=>[]); edges.forEach((e,ei)=>{ adj[e.a].push(ei); adj[e.b].push(ei); });
+    const deg1 = nodes.map((_,k)=>k).filter(k=>adj[k].length===1);
+    if(deg1.length!==2 || adj.some(a=>a.length>2)) return;
+    const pieces = []; let cur = deg1[0], prevE = -1; const nodeSeq = [nodes[cur]];
+    while(true){ const ei = adj[cur].find(e=>e!==prevE); if(ei==null) break; const e = edges[ei]; const fwd = e.a===cur; const pts = fwd ? e.pts : e.pts.slice().reverse();
+      pieces.push({ kind:e.kind, pts }); cur = fwd ? e.b : e.a; nodeSeq.push(nodes[cur]); prevE = ei; if(pieces.length>edges.length) break; }
+    if(pieces.length!==edges.length) return;
+    chains.push({ pieces, nodes:nodeSeq });
+  });
+  return chains;
+}
+/* correction des extrémités libres : trait de fermeture du tube (contour épais, perpendiculaire à l'axe), sinon dépassement par défaut */
+function tpFixEnds(chain, outlines, overshoot){
+  const nodes = chain.nodes.map(p=>p.slice());
+  const fix = (idx, piece, atStart)=>{
+    const pts = piece.pts, P = nodes[idx]; const q = atStart ? pts[Math.min(pts.length-1,2)] : pts[Math.max(0,pts.length-3)];
+    let t = [P[0]-q[0], P[1]-q[1]]; const l = Math.hypot(t[0],t[1]) || 1; t = [t[0]/l, t[1]/l]; let best = null;
+    outlines.forEach(o=>{ const a = o[0], b = o[o.length-1]; const dx = b[0]-a[0], dy = b[1]-a[1], L = Math.hypot(dx,dy); if(L<0.8||L>8) return; if(Math.abs((dx*t[0]+dy*t[1])/L)>0.12) return;
+      const mx = (a[0]+b[0])/2, my = (a[1]+b[1])/2, along = (mx-P[0])*t[0] + (my-P[1])*t[1], perp = Math.abs((mx-P[0])*t[1] - (my-P[1])*t[0]);
+      if(perp>0.6 || along>0.6 || along<-4.5) return; if(!best || Math.abs(along)<Math.abs(best.along)) best = { along }; });
+    const sh = best ? best.along : -overshoot; nodes[idx] = [P[0]+t[0]*sh, P[1]+t[1]*sh]; };
+  fix(0, chain.pieces[0], true); fix(nodes.length-1, chain.pieces[chain.pieces.length-1], false);
+  return nodes;
+}
+/* appariement des nœuds entre les 3 vues (DFS) */
+function tpSolve(F, S, T, tol){
+  const mF = F.pieces.length, mS = S.pieces.length, mT = T.pieces.length; const fn = F.nodes, sn = S.nodes, tn = T.nodes; const best = { sol:null };
+  const subsets = [[1,1,1],[1,1,0],[1,0,1],[0,1,1]];
+  const okNode = (a,b,c,ia,ib,ic,last,first)=>{ const e = (first||last) ? Math.max(tol,1.6) : tol;
+    return Math.abs(fn[a][1]-sn[b][1])<=e && Math.abs(fn[a][0]-tn[c][0])<=e; };
+  const dfs = (i,a,b,c,sol)=>{
+    if(best.sol) return;
+    if(a===mF && b===mS && c===mT){ if(i%2===1) best.sol = sol.slice(); return; }
+    if(i>2*Math.max(mF,mS,mT)+1) return;
+    for(const sub of (i%2===1 ? [[1,1,1]] : subsets)){
+      const na = a+sub[0], nb = b+sub[1], nc = c+sub[2]; if(na>mF||nb>mS||nc>mT) continue;
+      const kinds = []; if(sub[0]) kinds.push(F.pieces[a].kind); if(sub[1]) kinds.push(S.pieces[b].kind); if(sub[2]) kinds.push(T.pieces[c].kind);
+      if(i%2===0 && kinds.some(k=>k!=='line')) continue;
+      if(i%2===1 && !kinds.includes('arc')) continue;
+      const last = na===mF && nb===mS && nc===mT;
+      if(!okNode(na,nb,nc,0,0,0,last,false)) continue;
+      sol.push({ a:na, b:nb, c:nc }); dfs(i+1,na,nb,nc,sol); sol.pop(); if(best.sol) return;
+    }
+  };
+  if(!okNode(0,0,0,0,0,0,false,true)) return null;
+  dfs(0,0,0,0,[{a:0,b:0,c:0}]); return best.sol;
+}
+function tpReverse(ch){ return { pieces: ch.pieces.slice().reverse().map(p=>({ kind:p.kind, pts:p.pts.slice().reverse() })), nodes: ch.nodes.slice().reverse() }; }
+/* paths = tracés { pts:[[x,y]...], lw, dash } en mm sur la page ; renvoie { points, radii, scale... } */
+function tpReconstruct(paths, opt){
+  opt = opt || {};
+  const overshoot = opt.overshoot!=null ? opt.overshoot : 2.0;
+  const dashed = paths.filter(p=>p.dash && p.lw<0.25).map(p=>p.pts);
+  const outlines = paths.filter(p=>!p.dash && p.lw>=0.25 && p.lw<0.6 && p.pts.length===2).map(p=>p.pts);
+  let chains = tpChains(dashed).filter(c=>c.pieces.length>=7).sort((a,b)=>b.pieces.length-a.pieces.length).slice(0,3);
+  if(chains.length<3) throw new Error("Il faut 3 vues du tube avec leur axe en traits mixtes ; "+chains.length+" vue(s) exploitable(s) trouvée(s). Le plan n'est peut-être pas un plan vectoriel de tube cintré.");
+  chains = chains.map(c=>({ pieces:c.pieces, nodes:tpFixEnds(c, outlines, overshoot) }));
+  const perms = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]];
+  let found = null;
+  for(const pm of perms){
+    const F = chains[pm[0]];
+    for(const rs of [0,1]) for(const rt of [0,1]){
+      const S = rs ? tpReverse(chains[pm[1]]) : chains[pm[1]], T = rt ? tpReverse(chains[pm[2]]) : chains[pm[2]];
+      for(const tol of [0.35,0.8]){
+        const sol = tpSolve(F, S, T, tol); if(!sol) continue;
+        // cohérence de la profondeur Y entre la vue de côté (±x) et la vue de dessus (y)
+        for(const sg of [1,-1]){ let ok = true; const s0 = S.nodes[sol[0].b][0], t0 = T.nodes[sol[0].c][1];
+          for(const st of sol){ const ys = sg*(S.nodes[st.b][0]-s0), yt = T.nodes[st.c][1]-t0; if(Math.abs(ys-yt)>Math.max(tol,1.6)){ ok = false; break; } }
+          if(ok){ found = { F, S, T, sol, sg, tol }; break; } }
+        if(found) break; }
+      if(found) break; }
+    if(found) break; }
+  if(!found) throw new Error("Les trois vues n'ont pas pu être mises en correspondance (nœuds des cintres incohérents entre vues).");
+  const { F, S, T, sol, sg } = found;
+  const sc = opt.scale || 1;
+  const s0 = S.nodes[0][0], t0 = T.nodes[0][1];
+  const N = sol.map(st=>{ const X = (F.nodes[st.a][0] + T.nodes[st.c][0])/2, Z = (F.nodes[st.a][1] + S.nodes[st.b][1])/2, Y = (sg*(S.nodes[st.b][0]-s0) + (T.nodes[st.c][1]-t0))/2; return [X,Y,Z]; });
+  const base = N[0].slice(); const P3 = N.map(p=>[(p[0]-base[0])*sc,(p[1]-base[1])*sc,(p[2]-base[2])*sc]);
+  return { nodes:P3, nPieces:sol.length-1, views:{ F, S, T }, sg };
+}
+
+/* lit les textes du plan : rayon de cintrage, Ø x épaisseur, échelle, LRA annoncée */
+async function tpPlanTexts(lib, buf){
+  const doc = await lib.getDocument({ data: new Uint8Array(buf) }).promise; const page = await doc.getPage(1); const tc = await page.getTextContent();
+  const items = tc.items.map(i=>String(i.str||'').trim()).filter(Boolean); const num = x=>parseFloat(String(x).replace(',','.')); const out = { R:null, OD:null, Ep:null, scale:null, lra:null };
+  items.forEach(t=>{ let m;
+    if((m = /^R\s*(\d+(?:[.,]\d+)?)$/.exec(t))) out.R = out.R || num(m[1]);
+    if((m = /(?:[Ø⌀∅]\s*)?(\d+(?:[.,]\d+)?)\s*[x×]\s*Ep\.?\s*(\d+(?:[.,]\d+)?)/i.exec(t))){ out.OD = num(m[1]); out.Ep = num(m[2]); }
+    if((m = /^(\d+(?:[.,]\d+)?)\s*:\s*(\d+(?:[.,]\d+)?)$/.exec(t)) && !out.scale){ const a = num(m[1]), b = num(m[2]); if(a>0 && b>0) out.scale = b/a; }
+    if((m = /(?:longueur\s+de\s+fibre\s+neutre|LRA|d[ée]velopp[ée]e?)[^0-9]{0,12}(\d+(?:[.,]\d+)?)\s*mm/i.exec(t))) out.lra = num(m[1]); });
+  return out;
+}
+function tpArcRadii(rec){
+  const rs = []; Object.values(rec.views).forEach(v=>v.pieces.forEach(pc=>{ if(pc.kind!=='arc') return; const p = pc.pts, a = p[0], b = p[Math.floor(p.length/2)], c = p[p.length-1];
+    const d = 2*(a[0]*(b[1]-c[1]) + b[0]*(c[1]-a[1]) + c[0]*(a[1]-b[1])); if(Math.abs(d)<1e-9) return;
+    const ux = ((a[0]**2+a[1]**2)*(b[1]-c[1]) + (b[0]**2+b[1]**2)*(c[1]-a[1]) + (c[0]**2+c[1]**2)*(a[1]-b[1]))/d, uy = ((a[0]**2+a[1]**2)*(c[0]-b[0]) + (b[0]**2+b[1]**2)*(a[0]-c[0]) + (c[0]**2+c[1]**2)*(b[0]-a[0]))/d;
+    rs.push(Math.hypot(a[0]-ux, a[1]-uy)); }));
+  rs.sort((x,y)=>x-y); return rs.length ? rs[Math.floor(rs.length/2)] : null;
+}
+function tpNiceScale(x){ const L = [0.05,0.1,0.2,0.25,0.5,1,2,2.5,4,5,10,20,50]; let b = L[0]; L.forEach(v=>{ if(Math.abs(Math.log(v/x))<Math.abs(Math.log(b/x))) b = v; }); return Math.abs(Math.log(b/x))<0.04 ? b : x; }
+/* nœuds de l'axe (mm page) -> points d'intersection des droites, en mm réels */
+function tpBuildRaw(rec, tx, ov){
+  ov = ov || {};
+  const rArc = tpArcRadii(rec); let sc = ov.scale>0 ? ov.scale : null, scSrc = sc ? 'saisie' : null;
+  if(!sc && tx.R && rArc){ sc = tpNiceScale(tx.R/rArc); scSrc = 'rayon R'+tx.R+' / arc du plan'; }
+  if(!sc && tx.scale){ sc = tx.scale; scSrc = 'échelle écrite sur le plan'; }
+  if(!sc){ sc = 1; scSrc = 'par défaut (échelle 1)'; }
+  const N = rec.nodes.map(p=>p.map(x=>x*sc)), m = N.length/2; if(m<2) throw new Error('Tube sans cintre détecté.');
+  const A = [], D = []; for(let k=0;k<m;k++){ const a = N[2*k], b = N[2*k+1], d = v3.sub(b,a), l = v3.len(d); if(l<1e-6) throw new Error('Tronçon droit de longueur nulle (cintres consécutifs) : non géré.'); A.push(a); D.push(v3.mul(d,1/l)); }
+  const pts = [N[0].slice()];
+  for(let k=1;k<m;k++){ const d1 = D[k-1], d2 = D[k], w = v3.sub(A[k-1],A[k]), b = v3.dot(d1,d2), dd = v3.dot(d1,w), e = v3.dot(d2,w), den = 1-b*b; let q;
+    if(den<1e-9) q = v3.mul(v3.add(N[2*k-1],N[2*k]),0.5); else { const t1 = (b*e-dd)/den, t2 = (e-b*dd)/den; q = v3.mul(v3.add(v3.add(A[k-1],v3.mul(d1,t1)), v3.add(A[k],v3.mul(d2,t2))),0.5); }
+    pts.push(q); }
+  pts.push(N[2*m-1].slice());
+  const R = ov.R>0 ? ov.R : (tx.R || (rArc ? rArc*sc : 15));
+  const OD = ov.OD>0 ? ov.OD : (tx.OD || 0), ep = ov.Ep>0 ? ov.Ep : tx.Ep;
+  return { points:pts, radii:pts.slice(1,-1).map(()=>R), OD, ID: (OD && ep) ? OD-2*ep : null, fromPdf:true, pdfScale:sc, pdfScaleSrc:scSrc, planLra:tx.lra, rTxt:tx.R, rArc };
+}
+
 function renderCintrage(){
   const view = document.getElementById('view');
   const raw = cintrage.raw;
@@ -2809,19 +2954,27 @@ function renderCintrage(){
       <div>
         <div class="eyebrow">Cintrage</div>
         <h1>Cintrage de tube</h1>
-        <div class="lede">Charge le fichier STEP d'un tube cintré : l'application relève les points d'intersection de la ligne moyenne, calcule la LRA (longueur développée) et exporte le tout dans Excel.</div>
+        <div class="lede">Charge le fichier STEP ou le plan PDF d'un tube cintré : l'application relève les points d'intersection de la ligne moyenne, calcule la LRA (longueur développée) et exporte le tout dans Excel.</div>
       </div>
     </header>
 
     <div class="modal" style="max-width:760px;margin:0 0 24px;box-shadow:none;">
       <div class="field">
-        <label>Fichier STEP du tube cintré</label>
-        <input type="file" id="cint-file" accept=".step,.stp">
+        <label>Fichier STEP ou plan PDF du tube cintré</label>
+        <input type="file" id="cint-file" accept=".step,.stp,.pdf">
         ${cintrage.fileName ? `<span class="hint" style="font-size:11px;color:var(--ink-dim);display:block;margin-top:4px;">Fichier chargé : ${escapeHtml(cintrage.fileName)}</span>` : ''}
-        <span class="hint" style="font-size:11px;color:var(--ink-dim);display:block;margin-top:4px;">Le tube doit être un solide ou une surface avec ses tronçons droits (cylindres) et ses cintres (tores).</span>
+        <span class="hint" style="font-size:11px;color:var(--ink-dim);display:block;margin-top:4px;">STEP : solide ou surface avec ses tronçons droits (cylindres) et ses cintres (tores). PDF : plan vectoriel (SolidWorks, CATIA…) avec 3 vues et l'axe du tube en traits mixtes ; les coordonnées sont relevées par rapport à l'extrémité de départ.</span>
       </div>
       ${cintrage.error ? `<div style="color:var(--danger);font-size:13px;margin-top:10px;">${escapeHtml(cintrage.error)}</div>` : ''}
       ${raw && raw.estimated ? `<div style="font-size:12px;color:var(--ink-dim);margin-top:10px;line-height:1.6;background:var(--panel-2,#f4f4f2);border-radius:8px;padding:10px 12px;">Tube modélisé en surfaces B-spline (sans cylindres ni tores) : la ligne moyenne a été reconstituée à partir des surfaces${raw.name ? ' du solide « ' + escapeHtml(String(raw.name).split('|').slice(-2,-1)[0] || raw.name) + ' »' : ''}. Précision attendue : environ ±0,3 mm sur les points et ±0,5° sur les angles. <b>Rayon de cintrage estimé : ${raw.radii.length ? cintrageFmt(raw.radii[0],1) : '—'} mm</b> — saisis le rayon réel de ton outil dans le champ « Rayon de cintrage imposé » pour obtenir une LRA exacte.</div>` : ''}
+
+      ${raw && raw.fromPdf ? (()=>{ const ov = (cintrage.pdf && cintrage.pdf.ov) || {}; const ecart = raw.planLra && m ? (m.LRA - raw.planLra) : null;
+        return `<div style="font-size:12px;color:var(--ink-dim);margin-top:10px;line-height:1.6;background:var(--panel-2,#f4f4f2);border-radius:8px;padding:10px 12px;">Plan PDF lu : axe du tube relevé sur les 3 vues. Échelle ×${cintrageFmt(raw.pdfScale,2)} (${escapeHtml(raw.pdfScaleSrc)}).${raw.planLra && m ? ` LRA indiquée sur le plan : <b>${cintrageFmt(raw.planLra,1)} mm</b> — calculée : <b>${cintrageFmt(m.LRA,1)} mm</b> (écart ${ecart>=0?'+':''}${cintrageFmt(ecart,1)} mm).` : ''} Coordonnées relatives au point de départ (0 ; 0 ; 0). ${raw.OD ? '' : '<b style="color:var(--danger);">Diamètre non trouvé sur le plan : à saisir.</b> '}
+          <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;align-items:end;">
+            <label style="font-size:11px;">Échelle forcée<br><input type="number" step="any" id="cp-scale" value="${ov.scale||''}" placeholder="auto" style="width:90px;"></label>
+            <label style="font-size:11px;">Ø extérieur (mm)<br><input type="number" step="any" id="cp-od" value="${ov.OD||''}" placeholder="${raw.OD||'auto'}" style="width:90px;"></label>
+            <label style="font-size:11px;">Épaisseur (mm)<br><input type="number" step="any" id="cp-ep" value="${ov.Ep||''}" placeholder="${raw.ID!=null&&raw.OD? cintrageFmt((raw.OD-raw.ID)/2,1):'auto'}" style="width:90px;"></label>
+          </div></div>`; })() : ''}
 
       ${m ? `
       <div class="grid3" style="margin:16px 0;">
@@ -2920,8 +3073,15 @@ function renderCintrage(){
   document.getElementById('cint-file').onchange = async (e)=>{
     const file = e.target.files[0];
     if(!file) return;
-    cintrage.fileName = file.name; cintDevis.reference = file.name.replace(/\.(step|stp)$/i,''); cintrage.raw = null; cintrage.base = null; cintrage.error = ''; cintrage.wire = null; cintrage.rayonImpose = null;
+    cintrage.fileName = file.name; cintDevis.reference = file.name.replace(/\.(step|stp|pdf)$/i,''); cintrage.raw = null; cintrage.base = null; cintrage.error = ''; cintrage.wire = null; cintrage.rayonImpose = null; cintrage.pdf = null;
     try{
+      if(/\.pdf$/i.test(file.name)){
+        const buf = await file.arrayBuffer(); const lib = await loadPdfJs(); const sub = await pdfSubpaths(lib, buf.slice(0));
+        const rec = tpReconstruct(sub.map(q=>({ pts:q.map(c=>[c.x,c.y]), lw:q.lw||0, dash:!!q.dash })), { scale:1 });
+        const tx = await tpPlanTexts(lib, buf.slice(0)); cintrage.pdf = { rec, tx, ov:{} };
+        cintrage.base = [tpBuildRaw(rec, tx, {})]; cintrage.sel = 0; cintrage.inverse = false; cintrage.adjStart = 0; cintrage.adjEnd = 0;
+        cintrageRebuild(); toast('Plan analysé'); e.target.value = ''; renderCintrage(); return;
+      }
       const text = await file.text();
       try{ cintrage.wire = parseStepWireframe(text); }catch(err){ console.warn('Fil de fer STEP indisponible', err); }
       let splineErr = null; let list = null;
@@ -2937,6 +3097,7 @@ function renderCintrage(){
     e.target.value = '';
     renderCintrage();
   };
+  [['cp-scale','scale'],['cp-od','OD'],['cp-ep','Ep']].forEach(([id,k])=>{ const el = document.getElementById(id); if(el) el.onchange = ()=>{ const v = parseFloat(el.value); cintrage.pdf.ov[k] = v>0 ? v : null; try{ cintrage.base = [tpBuildRaw(cintrage.pdf.rec, cintrage.pdf.tx, cintrage.pdf.ov)]; cintrageRebuild(); cintrage.error = ''; }catch(err){ cintrage.error = err.message; } renderCintrage(); }; });
   const csel = document.getElementById('cint-sel'); if(csel) csel.onchange = ()=>{ cintrage.sel = +csel.value; cintrageRebuild(); renderCintrage(); };
   const cinv = document.getElementById('cint-inv'); if(cinv) cinv.onchange = ()=>{ cintrage.inverse = cinv.checked; cintrageRebuild(); renderCintrage(); };
   [['cint-adj0','adjStart'],['cint-adj1','adjEnd']].forEach(([id,k])=>{ const el = document.getElementById(id); if(el) el.onchange = ()=>{ cintrage[k] = parseFloat(el.value)||0; cintrageRebuild(); renderCintrage(); }; });
@@ -2950,7 +3111,7 @@ function renderCintrage(){
     el.onchange = ()=>{ const v = el.value; cintDevis[k] = t==='t' ? v.trim() : t==='q' ? Math.max(1, parseInt(v)||1) : t==='p' ? ((v.trim()!==''&&parseFloat(v)>=0)?parseFloat(v):null) : t==='m' ? (parseFloat(v)||0)/100 : (parseFloat(v)||0); renderCintrage(); }; });
   const cdCsv = document.getElementById('cd-csv');
   if(cdCsv) cdCsv.onclick = ()=>{ const dv = cintDevisCompute(m, raw); const blob = new Blob(['﻿'+cintDevisCsv(dv, raw)], { type:'text/csv;charset=utf-8' }); const a = document.createElement('a');
-    const nom = (cintDevis.reference || (cintrage.fileName||'devis').replace(/\.(step|stp)$/i,'')).replace(/[^\w\-]+/g,'_'); a.href = URL.createObjectURL(blob); a.download = `devis-cintrage-${nom}.csv`; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href), 4000); };
+    const nom = (cintDevis.reference || (cintrage.fileName||'devis').replace(/\.(step|stp|pdf)$/i,'')).replace(/[^\w\-]+/g,'_'); a.href = URL.createObjectURL(blob); a.download = `devis-cintrage-${nom}.csv`; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href), 4000); };
   cintrageAttachViewer();
 }
 
@@ -3921,16 +4082,17 @@ async function pdfSubpaths(lib, buf){
   const page = await doc.getPage(1); const ol = await page.getOperatorList();
   const O = lib.OPS, mm = 25.4/72;
   const mul = (m,n)=>[m[0]*n[0]+m[2]*n[1], m[1]*n[0]+m[3]*n[1], m[0]*n[2]+m[2]*n[3], m[1]*n[2]+m[3]*n[3], m[0]*n[4]+m[2]*n[5]+m[4], m[1]*n[4]+m[3]*n[5]+m[5]];
-  let ctm = [1,0,0,1,0,0]; const stack = []; const out = [];
+  let ctm = [1,0,0,1,0,0]; const stack = []; const out = []; let lwPdf = 1, dashPdf = false;
   const NPTS = {}; NPTS[O.moveTo]=2; NPTS[O.lineTo]=2; NPTS[O.curveTo]=6; NPTS[O.curveTo2]=4; NPTS[O.curveTo3]=4; NPTS[O.closePath]=0; NPTS[O.rectangle]=4;
   for(let i=0;i<ol.fnArray.length;i++){
     const fn = ol.fnArray[i], a = ol.argsArray[i];
-    if(fn===O.save) stack.push(ctm.slice()); else if(fn===O.restore) ctm = stack.pop() || ctm; else if(fn===O.transform) ctm = mul(ctm, a);
+    if(fn===O.save) stack.push([ctm.slice(), lwPdf, dashPdf]); else if(fn===O.restore){ const sv = stack.pop(); if(sv){ ctm = sv[0]; lwPdf = sv[1]; dashPdf = sv[2]; } } else if(fn===O.transform) ctm = mul(ctm, a);
+    else if(fn===O.setLineWidth) lwPdf = a[0]; else if(fn===O.setDash) dashPdf = !!(a[0] && a[0].length);
     else if(fn===O.constructPath){
       const nx = ol.fnArray[i+1]; if(nx===O.clip || nx===O.eoClip || nx===O.endPath) continue;
       const T = (x,y)=>({ x:(ctm[0]*x+ctm[2]*y+ctm[4])*mm, y:(ctm[1]*x+ctm[3]*y+ctm[5])*mm });
       let cur = null, start = null, last = null;
-      const flush = ()=>{ if(cur && cur.length>1) out.push(cur); cur = null; };
+      const flush = ()=>{ if(cur && cur.length>1){ cur.lw = lwPdf*Math.hypot(ctm[0],ctm[1])*mm; cur.dash = dashPdf; out.push(cur); } cur = null; };
       const bez = (p0,p1,p2,p3)=>{ for(let k=1;k<=16;k++){ const t=k/16, u=1-t; cur.push({ x:u*u*u*p0.x+3*u*u*t*p1.x+3*u*t*t*p2.x+t*t*t*p3.x, y:u*u*u*p0.y+3*u*u*t*p1.y+3*u*t*t*p2.y+t*t*t*p3.y }); } };
       const cmd = (k,c)=>{ // k : 'M','L','C','V','Y','Z','R' ; c : coordonnées
         if(k==='M'){ flush(); last = T(c[0],c[1]); start = last; cur = [last]; }
@@ -3940,7 +4102,7 @@ async function pdfSubpaths(lib, buf){
           else { const q=T(c[0],c[1]); p3=T(c[2],c[3]); p1={x:p0.x+2/3*(q.x-p0.x),y:p0.y+2/3*(q.y-p0.y)}; p2={x:p3.x+2/3*(q.x-p3.x),y:p3.y+2/3*(q.y-p3.y)}; }
           bez(p0,p1,p2,p3); last = p3; }
         else if(k==='Z'){ if(cur && start){ cur.push({x:start.x,y:start.y}); last = start; } flush(); }
-        else if(k==='R'){ flush(); const p=T(c[0],c[1]), q=T(c[0]+c[2],c[1]), r=T(c[0]+c[2],c[1]+c[3]), s=T(c[0],c[1]+c[3]); out.push([p,q,r,s,{x:p.x,y:p.y}]); last = p; start = p; }
+        else if(k==='R'){ flush(); const p=T(c[0],c[1]), q=T(c[0]+c[2],c[1]), r=T(c[0]+c[2],c[1]+c[3]), s=T(c[0],c[1]+c[3]); { const rc = [p,q,r,s,{x:p.x,y:p.y}]; rc.lw = lwPdf*Math.hypot(ctm[0],ctm[1])*mm; rc.dash = dashPdf; out.push(rc); } last = p; start = p; }
       };
       if(Array.isArray(a[0])){ const ops=a[0], co=a[1]; let k=0;
         ops.forEach(op=>{ const n=NPTS[op]; if(n==null) return; const c=co.slice(k,k+n); k+=n;
