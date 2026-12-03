@@ -415,7 +415,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
-   v6.4 (03/12) Cintrage : export PDF (vues iso/face/dessus/côté, coordonnées des intersections et des points de tangence, angles, rayons, LRA)
+   v6.4 (03/12) Cintrage : export PDF (vues iso/face/dessus/côté, XYZ des intersections, tableau LRA longueur/rayon/angle/rotation)
    v6.3 (02/12) Cintrage : lecture d'un plan PDF vectoriel (3 vues, axe en traits mixtes) en plus du STEP — coordonnées cartésiennes des intersections, rayons, LRA comparée à celle du plan
    v6.2 (02/12) Cintrage : tubes carrés / rectangulaires (plans + congés + tores), extrémités coupées en biais, section dans le devis et l'Excel
    v6.1 (30/11) Cintrage : tubes de gros diamètre en une seule surface spline (ex. Ø45) lus correctement (fenêtres de mesure adaptées au diamètre)
@@ -2481,11 +2481,9 @@ function cintrageReportHtml(m, raw){
   cintrage.view = saveView;
   const nb = m.bends.length, ref = cintDevis.reference || (cintrage.fileName||'tube').replace(/\.(step|stp|pdf)$/i,'');
   const rows = m.points.map((p,i)=>{ const b = (i>=1 && i<=nb) ? m.bends[i-1] : null; const st = i<m.straights.length ? m.straights[i].len : null;
-    return `<tr><td>${i===0?'Départ':(b?'P'+i:'Fin')}</td><td>${f(p[0],2)}</td><td>${f(p[1],2)}</td><td>${f(p[2],2)}</td><td>${b?f(b.deg,2):''}</td><td>${b?f(b.R,2):''}</td><td>${b?f(b.T,2):''}</td><td>${b?f(b.arc,2):''}</td><td>${st!=null?f(st,2):''}</td></tr>`; }).join('');
-  const tg = m.bends.map((b,k)=>{ const I = m.points[k+1], din = m.dirs[k], dout = m.dirs[k+1]; const A = v3.sub(I, v3.mul(din,b.T)), B = v3.add(I, v3.mul(dout,b.T)); let C = null;
-    if(b.th>1e-6){ const mv = v3.unit(v3.sub(dout, v3.mul(din, v3.dot(din,dout)))); C = v3.add(A, v3.mul(mv,b.R)); }
-    const c3 = q=>q ? `<td>${f(q[0],2)}</td><td>${f(q[1],2)}</td><td>${f(q[2],2)}</td>` : '<td></td><td></td><td></td>';
-    return `<tr><td>C${k+1}</td>${c3(A)}${c3(B)}${c3(C)}</tr>`; }).join('');
+    return `<tr><td>${i===0?'Départ':(b?'P'+i:'Fin')}</td><td>${f(p[0],2)}</td><td>${f(p[1],2)}</td><td>${f(p[2],2)}</td></tr>`; }).join('');
+  const lraRows = m.straights.map((st,j)=>{ const b = j<nb ? m.bends[j] : null;
+    return `<tr><td>${j+1}</td><td>${f(st.len,2)}</td><td>${b?f(b.R,2):''}</td><td>${b?f(b.deg,2):''}</td><td>${b&&b.B!=null?f(b.B,2):(b&&j===0?'0,00':'')}</td><td>${b?f(b.arc,2):''}</td></tr>`; }).join('');
   const sec = cintSecLabel(raw) + (raw.section ? '' : (raw.ID!=null ? ' · paroi '+f((raw.OD-raw.ID)/2,1) : ''));
   const planTxt = raw.fromPdf && raw.planLra ? ` · LRA indiquée sur le plan : ${f(raw.planLra,1)} mm (écart ${f(m.LRA-raw.planLra,1)} mm)` : '';
   return `<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>Cintrage ${esc(ref)}</title><style>
@@ -2497,8 +2495,9 @@ function cintrageReportHtml(m, raw){
     <h1>Tube cintré — ${esc(ref)}</h1><div class="sub">${esc(cintrage.fileName||'')} · édité le ${new Date().toLocaleDateString('fr-FR')} · FGM Group</div>
     <div class="kpi"><div><b>${f(m.LRA,1)} mm</b><span>LRA (longueur développée)${esc(planTxt)}</span></div><div><b>${nb}</b><span>cintrage${nb>1?'s':''}</span></div><div><b>${esc(sec)}</b><span>section</span></div><div><b>${f(m.sumStraight,1)} / ${f(m.sumArc,1)}</b><span>droits / arcs (mm)</span></div></div>
     <div class="grid">${imgs}</div>
-    <table><thead><tr><th>Point</th><th>X (mm)</th><th>Y (mm)</th><th>Z (mm)</th><th>Angle (°)</th><th>Rayon (mm)</th><th>Tangente (mm)</th><th>Arc (mm)</th><th>Droit suivant (mm)</th></tr></thead><tbody>${rows}</tbody></table>
-    <h2>Coordonnées cartésiennes des cintres (mm)</h2><table><thead><tr><th rowspan="2">Cintre</th><th colspan="3">Début de cintre (tangence)</th><th colspan="3">Fin de cintre (tangence)</th><th colspan="3">Centre de l'arc</th></tr><tr><th>X</th><th>Y</th><th>Z</th><th>X</th><th>Y</th><th>Z</th><th>X</th><th>Y</th><th>Z</th></tr></thead><tbody>${tg}</tbody></table>
+    <h2>Coordonnées X Y Z des intersections des lignes droites (mm)</h2><table style="width:60%"><thead><tr><th>Point</th><th>X (mm)</th><th>Y (mm)</th><th>Z (mm)</th></tr></thead><tbody>${rows}</tbody></table>
+    <h2>Tableau LRA — Longueur · Rayon · Angle</h2><table><thead><tr><th>N°</th><th>Longueur droite L (mm)</th><th>Rayon R (mm)</th><th>Angle A (°)</th><th>Rotation plan B (°)</th><th>Arc développé (mm)</th></tr></thead><tbody>${lraRows}<tr><td>Total</td><td>${f(m.sumStraight,2)}</td><td></td><td></td><td></td><td>${f(m.sumArc,2)}</td></tr></tbody></table>
+    <div style="margin-top:6px;font-size:13px;"><b>LRA = ${f(m.LRA,2)} mm</b></div>
     <div class="foot">Points = intersections des lignes moyennes (axes) ; coordonnées en mm. LRA = somme des longueurs droites + somme des arcs (rayon × angle).${raw.fromPdf ? ' Coordonnées relevées sur le plan PDF (échelle ×'+f(raw.pdfScale,2)+'), relatives au point de départ.' : ''}${cintrage.rayonImpose ? ' Rayon imposé : '+f(cintrage.rayonImpose,1)+' mm.' : ''}</div>
     </body></html>`;
 }
