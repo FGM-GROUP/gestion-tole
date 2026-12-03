@@ -415,6 +415,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
+   v6.5 (03/12) Cintrage : STEP avec tronçons en cylindres et cintres en surfaces B-spline (rayon de cintrage déduit de la tangente et de l'angle)
    v6.4 (03/12) Cintrage : export PDF (vues iso/face/dessus/côté, XYZ des intersections, tableau LRA longueur/rayon/angle/rotation)
    v6.3 (02/12) Cintrage : lecture d'un plan PDF vectoriel (3 vues, axe en traits mixtes) en plus du STEP — coordonnées cartésiennes des intersections, rayons, LRA comparée à celle du plan
    v6.2 (02/12) Cintrage : tubes carrés / rectangulaires (plans + congés + tores), extrémités coupées en biais, section dans le devis et l'Excel
@@ -429,7 +430,7 @@ let currentTab = 'inventaire';
    v5.2 (19/11) STEP : nombre de plis calculé (plis distincts, pièces cumulées) et affiché dans les résultats
    v5.1 (19/11) STEP à plusieurs pièces (sélection ou somme), épaisseur lue sur la face opposée, K par défaut 0,35 validé sur un plan CATIA
    v5.0 (19/11) Nouvel onglet Cintrage « Tube cintré (STEP) » (viewer 3D, points d'intersection, LRA, export Excel) ; Découpe laser : lecture STEP de tôle pliée avec calcul du développé (facteur K) */
-const APP_VERSION = '6.4';
+const APP_VERSION = '6.5';
 const APP_VERSION_DATE = '03/12/2026';
 
 /* ---------------------------------------------------------
@@ -2052,6 +2053,65 @@ function parseStepTubeCarre(text){
   return { points: pts, radii: order.map(bi=>bends[bi].Rc), OD: Math.max(w,lat), ID: null, section:{ w, h:lat, e, corner:rmaxB.rmax } };
 }
 
+/* Tube dont les tronçons droits sont des cylindres et les cintres des surfaces B-spline (tores absents) :
+   les axes viennent des cylindres, l'ordre du tube des faces voisines (arêtes communes), le rayon de cintrage de la tangente et de l'angle. */
+function parseStepTubeCylSpline(text){
+  const E = stepParseEntities(text);
+  const clean = x => x.replace(/'[^']*'/g,'');
+  const refs = x => (clean(x).match(/#\d+/g)||[]).map(y=>y.slice(1));
+  const nums = x => (clean(x).replace(/#\d+/g,'').match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g)||[]).map(parseFloat);
+  const point = id => { const e = E[id]; if(!e) return null; const n = nums(e.args); return n.length>=3 ? n.slice(0,3) : null; };
+  const place = id => { const e = E[id]; if(!e || e.type!=='AXIS2_PLACEMENT_3D') return null; const r = refs(e.args); const loc = point(r[0]), z = r[1] ? point(r[1]) : null; return (loc && z) ? { loc, z:v3.unit(z) } : null; };
+  const edgeOf = oid => { const e = E[oid]; return e && e.type==='ORIENTED_EDGE' ? refs(e.args)[0] : null; };
+  const faces = [];
+  Object.entries(E).forEach(([id,e])=>{
+    if(e.type!=='ADVANCED_FACE') return;
+    const r = refs(e.args), surf = r[r.length-1], bounds = r.slice(0,-1); const edges = new Set();
+    bounds.forEach(b=>{ const fb = E[b]; if(!fb) return; refs(fb.args).forEach(l=>{ const lp = E[l]; if(lp && lp.type==='EDGE_LOOP') refs(lp.args).forEach(o=>{ const ed = edgeOf(o); if(ed) edges.add(ed); }); }); });
+    const se = E[surf]; const f = { id, edges, kind:'autre' };
+    if(se && se.type==='CYLINDRICAL_SURFACE'){ const pl = place(refs(se.args)[0]), n = nums(se.args); if(pl && n.length){ f.kind = 'cyl'; f.P = pl.loc; f.d = pl.z; f.r = n[n.length-1]; } }
+    else if(se && se.type==='PLANE') f.kind = 'plan';
+    faces.push(f);
+  });
+  const cyls = faces.filter(f=>f.kind==='cyl'), bends = faces.filter(f=>f.kind==='autre');
+  if(cyls.length<2 || !bends.length) throw new Error('Tube cylindres + surfaces de cintrage non reconnu.');
+  const share = (a,b)=>[...a.edges].filter(x=>b.edges.has(x));
+  const link = bends.map(b=>({ b, c: cyls.filter(c=>share(b,c).length) })).filter(x=>x.c.length===2);
+  if(!link.length) throw new Error('Cintres non reliés aux tronçons droits.');
+  const adj = new Map(cyls.map(c=>[c,[]])); link.forEach(x=>{ adj.get(x.c[0]).push({ to:x.c[1], b:x.b }); adj.get(x.c[1]).push({ to:x.c[0], b:x.b }); });
+  const ends = cyls.filter(c=>adj.get(c).length===1); if(ends.length!==2) throw new Error('Chaîne de tronçons non linéaire.');
+  const order = [ends[0]], through = []; let prev = null, cur = ends[0];
+  while(true){ const nx = adj.get(cur).find(a=>a.to!==prev); if(!nx) break; through.push(nx.b); order.push(nx.to); prev = cur; cur = nx.to; if(order.length>cyls.length) break; }
+  if(order.length!==cyls.length) throw new Error('Chaîne de tronçons incomplète.');
+  const vert = {}; const vpt = id => { const e = E[id]; return e && e.type==='VERTEX_POINT' ? point(refs(e.args)[0]) : null; };
+  const edgeVerts = ed => { const e = E[ed]; if(!e) return []; return refs(e.args).slice(0,2).map(vpt).filter(Boolean); };
+  const axial = (c,p)=>v3.dot(v3.sub(p,c.P),c.d);
+  const rOut = Math.max(...cyls.map(c=>c.r));
+  const L = order.map(c=>({ P:c.P, d:c.d, c }));
+  // sommets : intersection (milieu du segment minimal) de deux axes consécutifs
+  const inter = (a,b)=>{ const w = v3.sub(a.P,b.P), bb = v3.dot(a.d,b.d), dd = v3.dot(a.d,w), ee = v3.dot(b.d,w), den = 1-bb*bb; if(den<1e-10) return null;
+    const t1 = (bb*ee-dd)/den, t2 = (ee-bb*dd)/den; return v3.mul(v3.add(v3.add(a.P,v3.mul(a.d,t1)), v3.add(b.P,v3.mul(b.d,t2))),0.5); };
+  const V = []; for(let k=0;k<L.length-1;k++){ const q = inter(L[k],L[k+1]); if(!q) throw new Error('Deux tronçons consécutifs sont parallèles.'); V.push(q); }
+  // extrémités libres : sommets des arêtes du cylindre qui ne touchent aucun cintre
+  const freeEnd = (k,toward)=>{ const c = order[k], bendEdges = new Set(); through.forEach(b=>share(b,c).forEach(x=>bendEdges.add(x)));
+    const pts = []; c.edges.forEach(ed=>{ if(!bendEdges.has(ed)) edgeVerts(ed).forEach(p=>pts.push(p)); });
+    if(!pts.length) return null; const ax = pts.map(p=>axial(c,p)); const mean = ax.reduce((a,b)=>a+b,0)/ax.length; return v3.add(c.P, v3.mul(c.d, mean)); };
+  const P0 = freeEnd(0), P1 = freeEnd(L.length-1);
+  if(!P0 || !P1) throw new Error("Extrémités du tube introuvables.");
+  const pts = [P0].concat(V, [P1]);
+  // rayons de cintrage : R = T / tan(θ/2), T = distance du sommet au point de tangence (sommets des arêtes communes cintre/cylindre)
+  const radii = [];
+  for(let k=0;k<through.length;k++){
+    const b = through[k], a = order[k], c2 = order[k+1];
+    const tp = (cy)=>{ const vs = []; share(b,cy).forEach(ed=>edgeVerts(ed).forEach(p=>vs.push(p))); if(!vs.length) return null; const m = vs.reduce((s,p)=>v3.add(s,p),[0,0,0]); return v3.mul(m,1/vs.length); };
+    const ta = tp(a), tb = tp(c2); const Vk = V[k];
+    const d1 = v3.unit(v3.sub(V[k], pts[k])), d2 = v3.unit(v3.sub(pts[k+2], V[k]));
+    const th = Math.acos(Math.max(-1,Math.min(1,v3.dot(d1,d2))));
+    const T = ((ta ? v3.len(v3.sub(Vk,ta)) : 0) + (tb ? v3.len(v3.sub(Vk,tb)) : 0)) / ((ta?1:0)+(tb?1:0) || 1);
+    radii.push(th>1e-6 ? T/Math.tan(th/2) : 0);
+  }
+  return { points:pts, radii, OD:2*rOut, ID:null };
+}
 function stepStatements(text){
   const body = text.replace(/\/\*[\s\S]*?\*\//g,'');
   const S = new Map();
@@ -3123,7 +3183,8 @@ function renderCintrage(){
       const text = await file.text();
       try{ cintrage.wire = parseStepWireframe(text); }catch(err){ console.warn('Fil de fer STEP indisponible', err); }
       let splineErr = null; let list = null;
-      if(/B_SPLINE_SURFACE/.test(text)){ try{ list = parseStepTubeSplineAll(text); }catch(err){ splineErr = err; console.warn('Lecture B-spline impossible', err); } }
+      if(/B_SPLINE_SURFACE/.test(text) && !/TOROIDAL_SURFACE/.test(text) && /CYLINDRICAL_SURFACE/.test(text)){ try{ list = [parseStepTubeCylSpline(text)]; }catch(err){ console.warn('Cylindres + B-splines non reconnu', err); list = null; } }
+      if(!list && /B_SPLINE_SURFACE/.test(text)){ try{ list = parseStepTubeSplineAll(text); }catch(err){ splineErr = err; console.warn('Lecture B-spline impossible', err); } }
       if(!list){ try{ list = [parseStepTube(text)]; }catch(err){ try{ list = [parseStepTubeCarre(text)]; }catch(err2){ console.warn('Tube carré non reconnu', err2); if(splineErr) throw splineErr; throw err; } } }
       cintrage.base = list; cintrage.sel = 0; cintrage.inverse = false; cintrage.adjStart = 0; cintrage.adjEnd = 0;
       cintrageRebuild();
