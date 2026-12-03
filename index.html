@@ -415,6 +415,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
+   v6.4 (03/12) Cintrage : export PDF (vues iso/face/dessus/côté, coordonnées des intersections et des points de tangence, angles, rayons, LRA)
    v6.3 (02/12) Cintrage : lecture d'un plan PDF vectoriel (3 vues, axe en traits mixtes) en plus du STEP — coordonnées cartésiennes des intersections, rayons, LRA comparée à celle du plan
    v6.2 (02/12) Cintrage : tubes carrés / rectangulaires (plans + congés + tores), extrémités coupées en biais, section dans le devis et l'Excel
    v6.1 (30/11) Cintrage : tubes de gros diamètre en une seule surface spline (ex. Ø45) lus correctement (fenêtres de mesure adaptées au diamètre)
@@ -428,8 +429,8 @@ let currentTab = 'inventaire';
    v5.2 (19/11) STEP : nombre de plis calculé (plis distincts, pièces cumulées) et affiché dans les résultats
    v5.1 (19/11) STEP à plusieurs pièces (sélection ou somme), épaisseur lue sur la face opposée, K par défaut 0,35 validé sur un plan CATIA
    v5.0 (19/11) Nouvel onglet Cintrage « Tube cintré (STEP) » (viewer 3D, points d'intersection, LRA, export Excel) ; Découpe laser : lecture STEP de tôle pliée avec calcul du développé (facteur K) */
-const APP_VERSION = '6.3';
-const APP_VERSION_DATE = '02/12/2026';
+const APP_VERSION = '6.4';
+const APP_VERSION_DATE = '03/12/2026';
 
 /* ---------------------------------------------------------
    🔧 CONFIGURATION — collez ici les valeurs de votre projet Firebase
@@ -2471,6 +2472,44 @@ function cintrageAttachViewer(){
 
 function cintrageFmt(n,d){ return (n==null||isNaN(n)) ? '—' : Number(n).toFixed(d==null?1:d).replace('.',','); }
 
+
+/* Rapport PDF (impression navigateur -> « Enregistrer au format PDF ») : vues, coordonnées, cintrages, LRA */
+function cintrageReportHtml(m, raw){
+  const f = (n,d)=>cintrageFmt(n!=null && Math.abs(n)<0.005 ? 0 : n,d), esc = escapeHtml;
+  const saveView = cintrage.view; const views = [['Iso',-0.7,0.45],['Face',0,0],['Dessus',0,1.5707],['Côté',-1.5707,0]];
+  const imgs = views.map(([t,yaw,pitch])=>{ cintrage.view = { yaw, pitch, zoom:1 }; return `<figure><div class="img">${cintrageViewerSvg().replace(/width="100%"/,'width="100%"').replace(/style="[^"]*"/,'style="display:block;background:#fff;"')}</div><figcaption>${t}</figcaption></figure>`; }).join('');
+  cintrage.view = saveView;
+  const nb = m.bends.length, ref = cintDevis.reference || (cintrage.fileName||'tube').replace(/\.(step|stp|pdf)$/i,'');
+  const rows = m.points.map((p,i)=>{ const b = (i>=1 && i<=nb) ? m.bends[i-1] : null; const st = i<m.straights.length ? m.straights[i].len : null;
+    return `<tr><td>${i===0?'Départ':(b?'P'+i:'Fin')}</td><td>${f(p[0],2)}</td><td>${f(p[1],2)}</td><td>${f(p[2],2)}</td><td>${b?f(b.deg,2):''}</td><td>${b?f(b.R,2):''}</td><td>${b?f(b.T,2):''}</td><td>${b?f(b.arc,2):''}</td><td>${st!=null?f(st,2):''}</td></tr>`; }).join('');
+  const tg = m.bends.map((b,k)=>{ const I = m.points[k+1], din = m.dirs[k], dout = m.dirs[k+1]; const A = v3.sub(I, v3.mul(din,b.T)), B = v3.add(I, v3.mul(dout,b.T)); let C = null;
+    if(b.th>1e-6){ const mv = v3.unit(v3.sub(dout, v3.mul(din, v3.dot(din,dout)))); C = v3.add(A, v3.mul(mv,b.R)); }
+    const c3 = q=>q ? `<td>${f(q[0],2)}</td><td>${f(q[1],2)}</td><td>${f(q[2],2)}</td>` : '<td></td><td></td><td></td>';
+    return `<tr><td>C${k+1}</td>${c3(A)}${c3(B)}${c3(C)}</tr>`; }).join('');
+  const sec = cintSecLabel(raw) + (raw.section ? '' : (raw.ID!=null ? ' · paroi '+f((raw.OD-raw.ID)/2,1) : ''));
+  const planTxt = raw.fromPdf && raw.planLra ? ` · LRA indiquée sur le plan : ${f(raw.planLra,1)} mm (écart ${f(m.LRA-raw.planLra,1)} mm)` : '';
+  return `<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>Cintrage ${esc(ref)}</title><style>
+    @page{size:A4;margin:12mm}*{box-sizing:border-box}body{font-family:Arial,Helvetica,sans-serif;color:#111;font-size:11px;margin:0}
+    h1{font-size:18px;margin:0 0 2px}h2{font-size:12px;margin:12px 0 0}.sub{color:#555;margin-bottom:10px}.kpi{display:flex;gap:10px;margin:10px 0}.kpi div{flex:1;border:1px solid #bbb;border-radius:6px;padding:8px 10px}.kpi b{display:block;font-size:20px}.kpi span{color:#555;font-size:10px}
+    .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:8px 0}figure{margin:0;border:1px solid #ccc;border-radius:6px;overflow:hidden}.img{height:52mm;overflow:hidden}.img svg{width:100%;height:100%}figcaption{font-size:10px;padding:3px 8px;background:#f2f2f2;border-top:1px solid #ccc}
+    table{width:100%;border-collapse:collapse;margin-top:8px}th,td{border:1px solid #bbb;padding:3px 5px;text-align:right}th{background:#eee;font-size:10px}td:first-child,th:first-child{text-align:left;font-weight:600}
+    .foot{margin-top:8px;color:#555;font-size:10px;line-height:1.5}</style></head><body>
+    <h1>Tube cintré — ${esc(ref)}</h1><div class="sub">${esc(cintrage.fileName||'')} · édité le ${new Date().toLocaleDateString('fr-FR')} · FGM Group</div>
+    <div class="kpi"><div><b>${f(m.LRA,1)} mm</b><span>LRA (longueur développée)${esc(planTxt)}</span></div><div><b>${nb}</b><span>cintrage${nb>1?'s':''}</span></div><div><b>${esc(sec)}</b><span>section</span></div><div><b>${f(m.sumStraight,1)} / ${f(m.sumArc,1)}</b><span>droits / arcs (mm)</span></div></div>
+    <div class="grid">${imgs}</div>
+    <table><thead><tr><th>Point</th><th>X (mm)</th><th>Y (mm)</th><th>Z (mm)</th><th>Angle (°)</th><th>Rayon (mm)</th><th>Tangente (mm)</th><th>Arc (mm)</th><th>Droit suivant (mm)</th></tr></thead><tbody>${rows}</tbody></table>
+    <h2>Coordonnées cartésiennes des cintres (mm)</h2><table><thead><tr><th rowspan="2">Cintre</th><th colspan="3">Début de cintre (tangence)</th><th colspan="3">Fin de cintre (tangence)</th><th colspan="3">Centre de l'arc</th></tr><tr><th>X</th><th>Y</th><th>Z</th><th>X</th><th>Y</th><th>Z</th><th>X</th><th>Y</th><th>Z</th></tr></thead><tbody>${tg}</tbody></table>
+    <div class="foot">Points = intersections des lignes moyennes (axes) ; coordonnées en mm. LRA = somme des longueurs droites + somme des arcs (rayon × angle).${raw.fromPdf ? ' Coordonnées relevées sur le plan PDF (échelle ×'+f(raw.pdfScale,2)+'), relatives au point de départ.' : ''}${cintrage.rayonImpose ? ' Rayon imposé : '+f(cintrage.rayonImpose,1)+' mm.' : ''}</div>
+    </body></html>`;
+}
+function cintrageExportPdf(m){
+  const raw = cintrage.raw; if(!raw || !m) return;
+  const old = document.getElementById('cint-print-frame'); if(old) old.remove();
+  const fr = document.createElement('iframe'); fr.id = 'cint-print-frame'; fr.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;';
+  document.body.appendChild(fr); const d = fr.contentDocument; d.open(); d.write(cintrageReportHtml(m, raw)); d.close();
+  setTimeout(()=>{ try{ fr.contentWindow.focus(); fr.contentWindow.print(); }catch(err){ toast('Impression impossible : '+err.message); } }, 300);
+}
+
 function cintrageExport(m){
   const nom = (cintrage.fileName||'tube').replace(/\.(step|stp)$/i,'');
   const raw = cintrage.raw;
@@ -2984,7 +3023,7 @@ function renderCintrage(){
       </div>
       <div class="grid2">
         <div class="field"><label>Rayon de cintrage imposé (mm) — vide = rayon lu dans le fichier</label><input type="number" step="0.1" min="0" id="cint-rayon" value="${cintrage.rayonImpose||''}" placeholder="${raw.radii.length ? cintrageFmt(raw.radii[0],1) : ''}"></div>
-        <div class="field" style="display:flex;align-items:flex-end;"><button class="btn primary" id="cint-export">Exporter en Excel</button></div>
+        <div class="field" style="display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap;"><button class="btn primary" id="cint-export">Exporter en Excel</button><button class="btn" id="cint-pdf">Exporter en PDF</button></div>
       </div>
       <div class="grid3" style="margin-bottom:10px;">
         ${cintrage.base && cintrage.base.length>1 ? `<div class="field"><label>Tube du fichier</label><select id="cint-sel">${cintrage.base.map((b,i)=>`<option value="${i}" ${i===cintrage.sel?'selected':''}>Tube ${i+1} — ${b.points.length-2} cintre(s), ${cintrageFmt(b.length,0)} mm${b.name?' ('+escapeHtml(String(b.name).slice(0,28))+')':''}</option>`).join('')}</select></div>` : '<div></div>'}
@@ -3105,6 +3144,7 @@ function renderCintrage(){
   if(rayon) rayon.onchange = ()=>{ const v = parseFloat(rayon.value); cintrage.rayonImpose = v>0 ? v : null; renderCintrage(); };
   const exp = document.getElementById('cint-export');
   if(exp) exp.onclick = ()=> cintrageExport(m);
+  const cpdf = document.getElementById('cint-pdf'); if(cpdf) cpdf.onclick = ()=> cintrageExportPdf(m);
   [['cd-ref','reference','t'],['cd-client','client','t'],['cd-qte','qte','q'],['cd-prog','programmeEur','n'],['cd-pec','priseEnChargeEur','n'],['cd-prixm','prixMetre','p'],['cd-barre','longueurBarre','n'],['cd-minmat','minMatiere','n'],['cd-coupe','coupeMm','n'],
     ['cd-tdeb','tempsDebit','n'],['cd-xdeb','tauxDebit','n'],['cd-treg','reglageCintrage','n'],['cd-tcin','tempsParCintre','n'],['cd-xcin','tauxCintrage','n'],['cd-tnet','tempsNettoyage','n'],['cd-xnet','tauxNettoyage','n'],['cd-marge','marge','m']].forEach(([id,k,t])=>{
     const el = document.getElementById(id); if(!el) return;
