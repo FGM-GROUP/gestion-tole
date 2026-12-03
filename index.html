@@ -415,7 +415,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
-   v6.7 (03/12) Devis découpe laser : sélection de plusieurs fichiers (STEP + fiche pièce PDF + plan PDF) — matière, épaisseur, quantités lues automatiquement, présentation inchangée
+   v6.7 (03/12) [épaisseur lue conservée même sans préréglage] Devis découpe laser : sélection de plusieurs fichiers (STEP + fiche pièce PDF + plan PDF) — matière, épaisseur, quantités lues automatiquement, présentation inchangée
    v6.6 (03/12) Cintrage : rayon de cintrage modifiable cintre par cintre dans le tableau (recalcul LRA, tangentes, PDF)
    v6.5 (03/12) Cintrage : STEP avec tronçons en cylindres et cintres en surfaces B-spline (rayon de cintrage déduit de la tangente et de l'angle)
    v6.4 (03/12) Cintrage : export PDF (vues iso/face/dessus/côté, XYZ des intersections, tableau LRA longueur/rayon/angle/rotation)
@@ -4458,6 +4458,7 @@ function lpParsePdf(lines, name){
   return { kind:'plan', name, bom, ep: th ? num(th[1]) : null, matiere: lpMatiereDepuisTexte(txt), nbLignes: lines.length };
 }
 
+function nearestPresetEp(m, ep){ const ks = Object.keys(LASER_PRESETS[m]||{}).map(Number); return ks.length ? ks.reduce((b,k)=>Math.abs(k-ep)<Math.abs(b-ep)?k:b, ks[0]) : ep; }
 function laserDossierApply(){
   const f = laserDossier.fiche; if(!f) return;
   if(f.matiere && LASER_PRESETS[f.matiere]) laserParams.matiere = f.matiere;
@@ -4527,7 +4528,7 @@ function renderDecoupeLaser(){
         <div class="field">
           <label>Épaisseur (mm) <span style="text-transform:none;letter-spacing:0;color:var(--ink-dim);font-weight:400;">(vitesses indicatives — ajuste selon ta machine)</span></label>
           <select id="laser-epaisseur">
-            ${Object.keys(LASER_PRESETS[laserParams.matiere]).map(ep=>`<option value="${ep}" ${String(laserParams.epaisseur)===ep?'selected':''}>${ep} mm</option>`).join('')}
+            ${[...new Set([...Object.keys(LASER_PRESETS[laserParams.matiere]).map(Number), Number(laserParams.epaisseur)])].sort((a,b)=>a-b).map(ep=>`<option value="${ep}" ${Number(laserParams.epaisseur)===ep?'selected':''}>${String(ep).replace('.',',')} mm${LASER_PRESETS[laserParams.matiere][ep]?'':' (lu dans le plan — pas de préréglage vitesse)'}</option>`).join('')}
           </select>
         </div>
       </div>
@@ -4627,13 +4628,13 @@ function renderDecoupeLaser(){
     laserParams.matiere = e.target.value;
     laserDevis.prixKgMatiere = null; // reprend le prix par défaut de la nouvelle matière
     const epaisseurs = Object.keys(LASER_PRESETS[laserParams.matiere]).map(Number);
-    if(!epaisseurs.includes(laserParams.epaisseur)) laserParams.epaisseur = epaisseurs[0];
-    laserParams.vitesse = LASER_PRESETS[laserParams.matiere][laserParams.epaisseur];
+    if(!(laserParams.epaisseur>0)) laserParams.epaisseur = epaisseurs[0];
+    laserParams.vitesse = LASER_PRESETS[laserParams.matiere][nearestPresetEp(laserParams.matiere, laserParams.epaisseur)];
     renderDecoupeLaser();
   };
   document.getElementById('laser-epaisseur').onchange = (e)=>{
     laserParams.epaisseur = Number(e.target.value);
-    laserParams.vitesse = LASER_PRESETS[laserParams.matiere][laserParams.epaisseur];
+    laserParams.vitesse = LASER_PRESETS[laserParams.matiere][nearestPresetEp(laserParams.matiere, laserParams.epaisseur)];
     renderDecoupeLaser();
   };
   document.getElementById('laser-vitesse').onchange = (e)=>{ laserParams.vitesse = parseFloat(e.target.value)||1; renderDecoupeLaser(); };
@@ -4712,7 +4713,7 @@ function renderDecoupeLaser(){
           const keys = Object.keys(LASER_PRESETS[laserParams.matiere]||{}).map(Number);
           if(keys.length){
             const near = keys.reduce((bst,k)=> Math.abs(k-laserResult.step.thickness) < Math.abs(bst-laserResult.step.thickness) ? k : bst, keys[0]);
-            laserParams.epaisseur = near; laserParams.vitesse = LASER_PRESETS[laserParams.matiere][near];
+            laserParams.epaisseur = laserResult.step.thickness; laserParams.vitesse = LASER_PRESETS[laserParams.matiere][near];
           }
         }else{
           laserStepModel = null; laserStepResults = [];
