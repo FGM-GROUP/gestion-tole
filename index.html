@@ -415,7 +415,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
-   v6.7 (03/12) Devis découpe laser : dossier de plans multi-fichiers (STEP + fiche pièce PDF + plan PDF) — matière, épaisseur, quantités et développés lus automatiquement
+   v6.7 (03/12) Devis découpe laser : sélection de plusieurs fichiers (STEP + fiche pièce PDF + plan PDF) — matière, épaisseur, quantités lues automatiquement, présentation inchangée
    v6.6 (03/12) Cintrage : rayon de cintrage modifiable cintre par cintre dans le tableau (recalcul LRA, tangentes, PDF)
    v6.5 (03/12) Cintrage : STEP avec tronçons en cylindres et cintres en surfaces B-spline (rayon de cintrage déduit de la tangente et de l'angle)
    v6.4 (03/12) Cintrage : export PDF (vues iso/face/dessus/côté, XYZ des intersections, tableau LRA longueur/rayon/angle/rotation)
@@ -4083,7 +4083,8 @@ function laserStepBuild(){
   if(!okIdx.length) throw new Error(laserStepResults[0].error);
   if(laserStepSel!=='all' && (laserStepSel>=laserStepResults.length || laserStepResults[laserStepSel].error)) laserStepSel = okIdx.length>1 ? 'all' : okIdx[0];
   if(okIdx.length===1) laserStepSel = okIdx[0];
-  laserResult = laserStepSel==='all' ? stepSheetCombine(okIdx.map(i=>laserStepResults[i])) : laserStepResults[laserStepSel];
+  const rep = []; okIdx.forEach(i=>{ const q = Math.max(1, Math.min(20, laserDossier.qty[i]||1)); for(let k=0;k<q;k++) rep.push(laserStepResults[i]); });
+  laserResult = laserStepSel==='all' ? stepSheetCombine(rep) : laserStepResults[laserStepSel];
 }
 
 /* =========================================================
@@ -4419,15 +4420,11 @@ function renderDevStep(){
 }
 
 /* ---------------------------------------------------------
-   DEVIS DÉCOUPE LASER — DOSSIER DE PLANS (plusieurs fichiers à la fois : STEP, DXF, PDF)
-   - fiche « Part Version Report » (PDF) : référence, nom, matière, épaisseur, masse estimée, traitement ;
-   - plan (PDF) : désignation et nomenclature (quantités) ;
-   - STEP : développé de chaque pièce (longueur de coupe, perçages, surface) ; DXF : analyse directe.
-   Les fichiers sont regroupés par numéro de pièce (première suite de 6 chiffres ou plus du nom de fichier).
+   DEVIS DÉCOUPE LASER — plusieurs fichiers d'un même dossier (STEP/DXF + fiche pièce PDF + plan PDF)
+   La fiche pièce (« Part Version Report ») renseigne la matière et l'épaisseur ; le STEP donne les développés
+   et, via l'assemblage, la quantité de chaque pièce. Fichiers rattachés par le numéro de pièce de leur nom.
 --------------------------------------------------------- */
-let laserPlans = { docs:{}, order:[], over:{}, busy:false, err:'' };
-const lpFr = (n,d)=> (n==null||isNaN(n)) ? '—' : Number(n).toLocaleString('fr-FR',{minimumFractionDigits:d==null?2:d,maximumFractionDigits:d==null?2:d});
-function lpKey(name){ const m = String(name).match(/\d{6,}/); return m ? m[0] : String(name).replace(/\.[^.]+$/,'').replace(/[^A-Za-z0-9]+/g,'_'); }
+let laserDossier = { fiche:null, plans:[], key:'', names:[], qty:[], warn:'' };
 function lpMatiereDepuisTexte(s){
   const t = String(s||'');
   if(/alumin|\balu\b|\bAW[\s-]?\d{4}|\b(?:5754|5086|5083|6061|6082|2024|7075|1050)\b/i.test(t)) return 'Aluminium';
@@ -4452,7 +4449,7 @@ function lpParsePdf(lines, name){
     const th = /Thickness\s*[:=]?\s*(\d+(?:[.,]\d+)?)\s*mm/i.exec(txt);
     const mass = /Estimated\s+Mass\s*:\s*(\d+(?:[.,]\d+)?)/i.exec(txt);
     return { kind:'fiche', name, ref:g(/Part\s+Number\s*:\s*([\w\-]+)/i), nom:g(/\bName\s*:\s*([^\n]+?)(?:\s{2,}|\s+Version|\n|$)/i), matiereTexte:matLine, matiere:lpMatiereDepuisTexte(matLine),
-      ep: th ? num(th[1]) : null, masseG: mass ? num(mass[1]) : null, traitement:g(/^Surface\s+Treatment\s*:\s*([^\n]+)/im), couleur:g(/COLOR\s*:\s*([^\n]+?)(?:\s+(?:DEF|Estimated)|\n|$)/) };
+      ep: th ? num(th[1]) : null, masseG: mass ? num(mass[1]) : null, traitement:g(/Surface\s+Treatment\s*:\s*([^\n]+)/i), couleur:g(/COLOR\s*:\s*([^\n]+?)(?:\s+(?:DEF|Estimated)|\n|$)/) };
   }
   // plan : nomenclature (n° désignation quantité) puis désignation
   const bom = []; let inBom = false;
@@ -4460,136 +4457,27 @@ function lpParsePdf(lines, name){
   const th = /(?:thickness|[ée]paisseur|[ée]p\.?)\s*[:=]?\s*(\d+(?:[.,]\d+)?)\s*mm/i.exec(txt);
   return { kind:'plan', name, bom, ep: th ? num(th[1]) : null, matiere: lpMatiereDepuisTexte(txt), nbLignes: lines.length };
 }
-async function lpAddFiles(fileList){
-  const files = Array.from(fileList||[]); if(!files.length) return;
-  laserPlans.busy = true; laserPlans.err = ''; renderDecoupeLaser();
-  const errs = [];
-  for(const f of files){
-    try{
-      const key = lpKey(f.name); const d = laserPlans.docs[key] || (laserPlans.docs[key] = { key, fiche:null, plans:[], steps:[], dxfs:[] }); if(!laserPlans.order.includes(key)) laserPlans.order.push(key);
-      if(/\.pdf$/i.test(f.name)){
-        const buf = await f.arrayBuffer(); const lib = await loadPdfJs(); const info = lpParsePdf(await lpPdfLines(lib, buf.slice(0)), f.name);
-        if(info.kind==='fiche') d.fiche = info; else d.plans = d.plans.filter(p=>p.name!==f.name).concat([info]);
-      }else if(/\.(step|stp)$/i.test(f.name)){
-        const text = await f.text(); const model = stepSheetParse(text);
-        const prod = []; (text.match(/PRODUCT\('[^']*','[^']*'/g)||[]).forEach(s=>{ const m = /PRODUCT\('([^']*)','([^']*)'/.exec(s); if(m) prod.push(m[1].replace(/_+$/,'')); });
-        const names = prod.length>model.solids.length ? prod.slice(prod.length-model.solids.length) : prod;
-        const results = model.solids.map((S,i)=>{ try{ return stepSheetUnfold(model, laserStepK, i); }catch(err){ return { error:err.message }; } });
-        const occ = {}; (text.match(/NEXT_ASSEMBLY_USAGE_OCCURRENCE\('[^']*'/g)||[]).forEach(x=>{ const n = x.replace(/^[^']*'/,'').replace(/'$/,'').replace(/_*\.\d+$/,'').replace(/_+$/,''); occ[n] = (occ[n]||0)+1; });
-        d.steps = d.steps.filter(s=>s.name!==f.name).concat([{ name:f.name, model, results, names, root:prod[0]||'', qty:names.map(n=>occ[n]||null) }]);
-      }else if(/\.dxf$/i.test(f.name)){
-        const text = await f.text(); d.dxfs = d.dxfs.filter(s=>s.name!==f.name).concat([{ name:f.name, result:analyzeDxfForLaser(text) }]);
-      }else errs.push(f.name+' : format non pris en charge');
-    }catch(err){ console.error(err); errs.push(f.name+' : '+err.message); }
-  }
-  laserPlans.busy = false; laserPlans.err = errs.join(' · ');
-  renderDecoupeLaser();
+
+function laserDossierApply(){
+  const f = laserDossier.fiche; if(!f) return;
+  if(f.matiere && LASER_PRESETS[f.matiere]) laserParams.matiere = f.matiere;
+  const ep = f.ep || (laserResult && laserResult.step ? laserResult.step.thickness : null);
+  if(ep>0){ laserParams.epaisseur = ep; const pre = LASER_PRESETS[laserParams.matiere]||{}; const ks = Object.keys(pre).map(Number);
+    if(ks.length){ const near = ks.reduce((b,k)=>Math.abs(k-ep)<Math.abs(b-ep)?k:b, ks[0]); laserParams.vitesse = pre[near]; laserDossier.presetEp = near; } }
 }
-/* pièces à chiffrer, déduites des fichiers déjà lus */
-function lpParts(){
-  const out = [];
-  laserPlans.order.forEach(key=>{
-    const d = laserPlans.docs[key]; if(!d) return; const f = d.fiche; const bom = d.plans.map(p=>p.bom).find(b=>b&&b.length) || [];
-    const dossier = (f && f.nom ? f.nom : (d.steps[0] && d.steps[0].root ? d.steps[0].root.replace(/^\d+_?/,'') : '')) || '';
-    const rows = [];
-    d.steps.forEach(s=> s.results.forEach((r,i)=> rows.push({ src:'STEP', fichier:s.name, nom:(s.names[i]||('Pièce '+(i+1))).replace(/^[A-Z]?\d+_/,''), res:r, asmQte:(s.qty&&s.qty[i])||null })));
-    d.dxfs.forEach(x=> rows.push({ src:'DXF', fichier:x.name, nom:x.name.replace(/\.dxf$/i,''), res:x.result }));
-    const unique = rows.filter(r=>!r.res.error).length;
-    if(!rows.length && f) rows.push({ src:'FICHE', fichier:f.name, nom:f.nom||key, res:null });
-    rows.forEach((r,i)=>{
-      const id = key+'#'+i, ov = laserPlans.over[id] || {};
-      const bomQte = r.asmQte || (bom.length===rows.length ? bom[i].qte : null);
-      const matiere = ov.matiere || (f && f.matiere) || (d.plans.find(p=>p.matiere)||{}).matiere || laserParams.matiere;
-      const epSTEP = r.res && r.res.step ? r.res.step.thickness : null;
-      const ep = ov.ep!=null ? ov.ep : (epSTEP || (f && f.ep) || (d.plans.find(p=>p.ep)||{}).ep || laserParams.epaisseur);
-      const preset = LASER_PRESETS[matiere] || {}; const ks = Object.keys(preset).map(Number);
-      const near = ks.length ? ks.reduce((b,k)=>Math.abs(k-ep)<Math.abs(b-ep)?k:b, ks[0]) : null;
-      const vitesse = ov.vitesse>0 ? ov.vitesse : (near!=null ? preset[near] : laserParams.vitesse);
-      out.push({ id, key, dossier, src:r.src, fichier:r.fichier, nom:r.nom, res:r.res, fiche:f, matiere, ep, vitesse, presetEp:near, qte: ov.qte>0 ? ov.qte : (bomQte||1), bomQte,
-        programme: ov.programme!=null ? ov.programme : (laserDevis.programmeEur||0), epDiff: !!(epSTEP && f && f.ep && Math.abs(epSTEP-f.ep)>0.05), erreur: r.res && r.res.error ? r.res.error : '' });
-    });
-  });
-  return out;
-}
-function lpCompute(p){
-  const mat = getMatiere(p.matiere); const d = laserDevis; const q = Math.max(1,parseInt(p.qte)||1);
-  if(!p.res || p.erreur) return { ok:false, qte:q, programme:p.programme, total:p.programme||0 };
-  const r = p.res; const bb = (r.netArea && r.netArea.bb) ? r.netArea.bb : r.bbox; const lg = bb.maxX-bb.minX, ht = bb.maxY-bb.minY;
-  const surf = r.netArea ? r.netArea.net : lg*ht; const poids = surf*p.ep/1e6*mat.densite; const prixKg = d.prixKgMatiere!=null ? d.prixKgMatiere : mat.prixKg;
-  const tmin = r.totalLength/(p.vitesse||1) + (r.pierces*laserParams.tempsPercage)/60; const L = laserLearnedRatio(p.matiere, p.ep); const tu = tmin*(L?L.ratio:1);
-  const matUnit = poids*prixKg, laserUnit = tu/60*(d.tauxLaser||0);
-  return { ok:true, qte:q, lg, ht, surf, poids, prixKg, tu, matUnit, laserUnit, programme:p.programme||0, total:(p.programme||0) + q*(matUnit+laserUnit) };
-}
-function lpTotals(parts){
-  const cs = parts.map(lpCompute); const sub = cs.reduce((s,c)=>s+c.total,0) + (laserDevis.priseEnChargeEur||0); const marge = sub*(laserDevis.marge||0);
-  return { cs, sub, marge, total: sub+marge };
-}
-function lpCsv(parts, T){
-  const fr = n => (Math.round(n*100)/100).toFixed(2).replace('.',','); const esc = v => `"${String(v==null?'':v).replace(/"/g,'""')}"`;
-  const cols = ['Date','Référence','Client','Dossier','Pièce','Matière','Épaisseur (mm)','Quantité','Longueur coupe (mm)','Perçages','Poids unit. (kg)','Prix/kg','Matière unit. HT','Laser unit. HT','Programme HT','Total HT'];
-  const date = new Date().toLocaleDateString('fr-FR'); const rows = parts.map((p,i)=>{ const c = T.cs[i]; return [date,laserDevis.reference,laserDevis.client,p.key+(p.dossier?' '+p.dossier:''),p.nom,p.matiere,p.ep,c.qte,p.res?Math.round(p.res.totalLength):'',p.res?p.res.pierces:'',c.ok?fr(c.poids):'',c.ok?fr(c.prixKg):'',c.ok?fr(c.matUnit):'',c.ok?fr(c.laserUnit):'',fr(c.programme),fr(c.total)]; });
-  const blank = ['','','','','','','','','','','','','','',''];
-  rows.push([date,laserDevis.reference,laserDevis.client,'','Prise en charge'].concat(blank.slice(0,10),[fr(laserDevis.priseEnChargeEur||0),fr(laserDevis.priseEnChargeEur||0)]).slice(0,16));
-  rows.push([date,laserDevis.reference,laserDevis.client,'','Marge '+Math.round((laserDevis.marge||0)*100)+' %'].concat(blank.slice(0,10),['',fr(T.marge)]).slice(0,16));
-  rows.push([date,laserDevis.reference,laserDevis.client,'','TOTAL devis HT'].concat(blank.slice(0,10),['',fr(T.total)]).slice(0,16));
-  return [cols.map(esc).join(';')].concat(rows.map(r=>r.map(esc).join(';'))).join('\r\n');
-}
-function laserPlansHtml(){
-  const parts = lpParts(); const T = lpTotals(parts); const matNames = ['Acier','Inox','Aluminium'];
-  const docs = laserPlans.order.map(k=>laserPlans.docs[k]).filter(Boolean);
-  const inp = (id,field,val,w,step)=>`<input type="number" step="${step||'any'}" class="lp-in" data-id="${id}" data-f="${field}" value="${val==null?'':val}" style="width:${w||64}px;text-align:right;">`;
-  return `
-  <div class="modal" style="max-width:1100px;margin:0 0 28px;box-shadow:none;">
-    <h3 style="font-family:var(--display);font-size:15px;margin:0 0 4px;">Dossier de plans — plusieurs fichiers d'un coup</h3>
-    <div class="hint" style="font-size:12px;color:var(--ink-dim);margin-bottom:10px;line-height:1.5;">Sélectionne ensemble le STEP, la fiche pièce (Part Version Report) et le plan PDF : la matière, l'épaisseur, les quantités de la nomenclature et le développé de chaque pièce sont lus automatiquement, puis chiffrés comme un devis découpe laser. Les fichiers sont rattachés par le numéro de pièce contenu dans leur nom.</div>
-    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;">
-      <input type="file" id="lp-files" multiple accept=".pdf,.stp,.step,.dxf">
-      ${docs.length ? `<button class="btn" id="lp-clear">Vider le dossier</button>` : ''}
-      ${laserPlans.busy ? '<span style="font-size:12px;color:var(--ink-dim);">Lecture en cours…</span>' : ''}
-    </div>
-    ${laserPlans.err ? `<div style="color:var(--danger);font-size:12px;margin-top:8px;">${escapeHtml(laserPlans.err)}</div>` : ''}
-    ${docs.map(d=>{ const f = d.fiche; return `<div style="border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-top:12px;font-size:12.5px;line-height:1.6;">
-      <b>${escapeHtml(d.key)}</b>${f&&f.nom?' — '+escapeHtml(f.nom):''}
-      <span style="color:var(--ink-dim);"> · ${d.steps.length} STEP, ${d.dxfs.length} DXF, ${d.plans.length} plan${d.plans.length>1?'s':''}, ${f?'fiche pièce lue':'pas de fiche pièce'}</span>
-      ${f ? `<div style="color:var(--ink-dim);">Matière lue : <b style="color:var(--ink);">${escapeHtml(f.matiereTexte||'—')}</b>${f.ep?` · épaisseur <b style="color:var(--ink);">${lpFr(f.ep,1)} mm</b>`:''}${f.masseG?` · masse estimée <b style="color:var(--ink);">${lpFr(f.masseG/1000,2)} kg</b>`:''}${f.traitement?` · traitement : ${escapeHtml(f.traitement)}`:''}${f.couleur?` · ${escapeHtml(f.couleur)}`:''}</div>` : ''}
-      ${d.plans.map(p=>p.bom&&p.bom.length?`<div style="color:var(--ink-dim);">Nomenclature (${escapeHtml(p.name)}) : ${p.bom.map(b=>escapeHtml(b.designation)+' × '+b.qte).join(' · ')}</div>`:'').join('')}
-    </div>`; }).join('')}
-    ${parts.length ? `
-    <div class="table-wrap" style="margin-top:14px;"><table style="min-width:980px;">
-      <thead><tr><th>Dossier</th><th>Pièce</th><th>Matière</th><th>Ép. (mm)</th><th>Qté</th><th>Coupe (m)</th><th>Perçages</th><th>Poids (kg)</th><th>Vitesse (mm/min)</th><th>Programme (€)</th><th>Matière (€)</th><th>Laser (€)</th><th>Total HT (€)</th></tr></thead>
-      <tbody>${parts.map((p,i)=>{ const c = T.cs[i]; return `<tr>
-        <td>${escapeHtml(p.key)}</td>
-        <td><b>${escapeHtml(p.nom)}</b><div style="font-size:11px;color:var(--ink-dim);">${p.src==='FICHE'?'fiche seule : ajoute le STEP ou le DXF':escapeHtml(p.src)+(c.ok?` · ${lpFr(c.lg,0)} × ${lpFr(c.ht,0)} mm`:'')}${p.erreur?` · <span style="color:var(--danger);">${escapeHtml(p.erreur)}</span>`:''}${p.epDiff?` · <span style="color:var(--danger);">épaisseur STEP ≠ fiche (${lpFr(p.fiche.ep,1)})</span>`:''}</div></td>
-        <td><select class="lp-in" data-id="${p.id}" data-f="matiere">${matNames.map(m=>`<option ${m===p.matiere?'selected':''}>${m}</option>`).join('')}</select></td>
-        <td>${inp(p.id,'ep',p.ep,56,'0.1')}</td><td>${inp(p.id,'qte',p.qte,50,'1')}${p.bomQte?`<div style="font-size:10.5px;color:var(--ink-dim);">assemblage : ${p.bomQte}</div>`:''}</td>
-        <td style="text-align:right;">${p.res&&!p.erreur?lpFr(p.res.totalLength/1000,2):'—'}</td><td style="text-align:right;">${p.res&&!p.erreur?p.res.pierces:'—'}</td>
-        <td style="text-align:right;">${c.ok?lpFr(c.poids,3):'—'}</td><td>${inp(p.id,'vitesse',p.vitesse,70,'100')}${p.presetEp!=null&&p.presetEp!==p.ep?`<div style="font-size:10.5px;color:var(--ink-dim);">préréglage ép. ${p.presetEp}</div>`:''}</td>
-        <td>${inp(p.id,'programme',p.programme,60,'1')}</td>
-        <td style="text-align:right;">${c.ok?lpFr(c.qte*c.matUnit):'—'}</td><td style="text-align:right;">${c.ok?lpFr(c.qte*c.laserUnit):'—'}</td><td style="text-align:right;"><b>${lpFr(c.total)}</b></td></tr>`; }).join('')}</tbody>
-    </table></div>
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:14px;max-width:960px;">
-      <div class="field"><label>Référence devis</label><input type="text" id="lp-ref" value="${escapeHtml(laserDevis.reference||'')}"></div>
-      <div class="field"><label>Client</label><input type="text" id="lp-client" value="${escapeHtml(laserDevis.client||'')}"></div>
-      <div class="field"><label>Taux laser (€/h)</label><input type="number" id="lp-taux" value="${laserDevis.tauxLaser}"></div>
-      <div class="field"><label>Prise en charge (€)</label><input type="number" id="lp-pec" value="${laserDevis.priseEnChargeEur}"></div>
-      <div class="field"><label>Marge (%)</label><input type="number" id="lp-marge" value="${Math.round((laserDevis.marge||0)*100)}"></div>
-    </div>
-    ${(()=>{ const f = docs.map(d=>d.fiche).find(x=>x&&x.masseG); if(!f) return ''; const cal = parts.reduce((s,p,i)=>s+(T.cs[i].ok?T.cs[i].poids*T.cs[i].qte:0),0); return `<div style="font-size:12px;color:var(--ink-dim);margin-top:8px;">Contrôle : masse des tôles à plat ${lpFr(cal,2)} kg (hors plis, soudures et visserie) pour ${lpFr(f.masseG/1000,2)} kg de masse estimée sur la fiche pièce.</div>`; })()}
-    <div style="display:flex;align-items:center;gap:16px;margin-top:14px;flex-wrap:wrap;">
-      <div style="font-size:13px;">Sous-total ${lpFr(T.sub)} € · marge ${lpFr(T.marge)} € · <b style="font-size:17px;">Total HT ${lpFr(T.total)} €</b></div>
-      <button class="btn primary" id="lp-csv">Exporter le devis (CSV)</button>
-    </div>` : ''}
-  </div>`;
-}
-function laserPlansBind(){
-  const fi = document.getElementById('lp-files'); if(fi) fi.onchange = ()=>{ const fl = Array.from(fi.files); fi.value = ''; lpAddFiles(fl); };
-  const clr = document.getElementById('lp-clear'); if(clr) clr.onclick = ()=>{ laserPlans = { docs:{}, order:[], over:{}, busy:false, err:'' }; renderDecoupeLaser(); };
-  document.querySelectorAll('.lp-in').forEach(el=>{ el.onchange = ()=>{ const id = el.dataset.id, f = el.dataset.f; const o = laserPlans.over[id] || (laserPlans.over[id] = {}); if(f==='matiere'){ o.matiere = el.value; delete o.vitesse; } else { const v = parseFloat(String(el.value).replace(',','.')); o[f] = isNaN(v) ? null : v; if(f==='ep') delete o.vitesse; } renderDecoupeLaser(); }; });
-  const bind = (id,fn)=>{ const e = document.getElementById(id); if(e) e.onchange = ()=>{ fn(e.value); renderDecoupeLaser(); }; };
-  bind('lp-ref', v=>laserDevis.reference = v); bind('lp-client', v=>laserDevis.client = v); bind('lp-taux', v=>laserDevis.tauxLaser = parseFloat(v)||0);
-  bind('lp-pec', v=>laserDevis.priseEnChargeEur = parseFloat(v)||0); bind('lp-marge', v=>laserDevis.marge = (parseFloat(v)||0)/100);
-  const csv = document.getElementById('lp-csv'); if(csv) csv.onclick = ()=>{ const parts = lpParts(), T = lpTotals(parts); const nom = (laserDevis.reference || 'dossier_plans').replace(/[^\w\-]+/g,'_');
-    const blob = new Blob(['﻿'+lpCsv(parts,T)],{type:'text/csv;charset=utf-8'}); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'devis_laser_'+nom+'.csv'; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),2000); };
+function laserDossierCard(){
+  const d = laserDossier, f = d.fiche; if(!f && !(d.plans.length)) return '';
+  const calc = laserResult && laserResult.netArea ? laserResult.netArea.net*laserParams.epaisseur/1e6*getMatiere(laserParams.matiere).densite : null;
+  const bom = (d.plans.find(p=>p.bom&&p.bom.length)||{}).bom;
+  return `<div style="border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px;margin:0 0 16px;background:var(--bg);font-size:13px;">
+    <div style="font-weight:600;margin-bottom:6px;">Fiche pièce lue${f&&f.ref?' — '+escapeHtml(f.ref):''}${f&&f.nom?' · '+escapeHtml(f.nom):''}</div>
+    <div style="color:var(--ink-dim);line-height:1.6;">
+      ${f ? `Matière : <b style="color:var(--ink);">${escapeHtml(f.matiereTexte||'—')}</b>${f.ep?` · épaisseur <b style="color:var(--ink);">${String(f.ep).replace('.',',')} mm</b>`:''}${f.masseG?` · masse estimée <b style="color:var(--ink);">${(f.masseG/1000).toFixed(2).replace('.',',')} kg</b>`:''}${f.traitement&&!/^refer/i.test(f.traitement)?`<br>Traitement : ${escapeHtml(f.traitement)}`:''}${f.couleur?` · couleur ${escapeHtml(f.couleur)}`:''}` : 'Aucune fiche pièce (Part Version Report) dans les fichiers chargés.'}
+      ${bom&&bom.length ? `<br>Nomenclature du plan : ${bom.map(b=>escapeHtml(b.designation)+' × '+b.qte).join(' · ')}` : ''}
+      ${f&&f.matiere ? `<br>Matière et épaisseur renseignées ci-dessous automatiquement${laserDossier.presetEp&&laserDossier.presetEp!==laserParams.epaisseur?` — vitesse prise au préréglage ${laserDossier.presetEp} mm (ajuste-la si besoin)`:''}.` : ''}
+      ${f&&f.masseG&&calc?`<br>Contrôle : tôle à plat ${calc.toFixed(2).replace('.',',')} kg pour la pièce affichée (la fiche donne la masse de tout l'ensemble, plis et soudures compris).`:''}
+      ${laserDossier.warn?`<br><span style="color:var(--danger);">${escapeHtml(laserDossier.warn)}</span>`:''}
+    </div></div>`;
 }
 
 function renderDecoupeLaser(){
@@ -4604,21 +4492,21 @@ function renderDecoupeLaser(){
       </div>
     </header>
 
-    ${laserPlansHtml()}
-
     <div class="modal" style="max-width:640px;margin:0 0 24px;box-shadow:none;">
       <div class="field">
-        <label>Fichier DXF ou STEP (pièce pliée)</label>
-        <input type="file" id="laser-file" accept=".dxf,.step,.stp">
+        <label>Fichiers : DXF ou STEP (pièce pliée) — avec, si tu les as, la fiche pièce et le plan en PDF</label>
+        <input type="file" id="laser-file" accept=".dxf,.step,.stp,.pdf" multiple>
+        <span class="hint" style="font-size:11px;color:var(--ink-dim);display:block;margin-top:4px;">Tu peux sélectionner plusieurs fichiers d'un coup (STEP + PDF) : la matière, l'épaisseur et les quantités sont lues dans les plans.</span>
         ${laserFileName ? `<span class="hint" style="font-size:11px;color:var(--ink-dim);display:block;margin-top:4px;">Fichier chargé : ${escapeHtml(laserFileName)}</span>` : ''}
       </div>
+      ${laserDossierCard()}
       ${laserResult && laserResult.step ? `
       <div style="border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px;margin:0 0 16px;background:var(--bg);font-size:13px;">
         <div style="font-weight:600;margin-bottom:6px;">Développé calculé depuis le STEP</div>
         <div style="color:var(--ink-dim);line-height:1.6;">Épaisseur lue : <b style="color:var(--ink);">${String(laserResult.step.thickness).replace('.',',')} mm</b> · ${laserResult.step.plis.length} pli${laserResult.step.plis.length>1?'s':''}${laserResult.step.plis.length ? ' (' + laserResult.step.plis.map(b=>Math.round(b.deg)+'° R'+(Math.round(b.rInt*10)/10)).join(', ') + ')' : ''} · développé ${(laserResult.bbox.maxX-laserResult.bbox.minX).toFixed(1).replace('.',',')} × ${(laserResult.bbox.maxY-laserResult.bbox.minY).toFixed(1).replace('.',',')} mm</div>
         ${laserStepResults.length>1 ? `<div class="field" style="margin:10px 0 0;max-width:420px;"><label>Pièce du fichier (${laserStepResults.length} pièces)</label><select id="laser-piece">
-          <option value="all" ${laserStepSel==='all'?'selected':''}>Toutes les pièces (somme)</option>
-          ${laserStepResults.map((r,i)=> r.error ? `<option value="${i}" disabled>Pièce ${i+1} — non dépliable</option>` : `<option value="${i}" ${laserStepSel===i?'selected':''}>Pièce ${i+1} — ${(r.bbox.maxX-r.bbox.minX).toFixed(1).replace('.',',')} × ${(r.bbox.maxY-r.bbox.minY).toFixed(1).replace('.',',')} mm, ép. ${r.step.thickness} mm</option>`).join('')}
+          <option value="all" ${laserStepSel==='all'?'selected':''}>Toutes les pièces${laserDossier.qty.some(q=>q>1)?' (avec les quantités de l\'assemblage)':' (somme)'}</option>
+          ${laserStepResults.map((r,i)=> r.error ? `<option value="${i}" disabled>Pièce ${i+1} — non dépliable</option>` : `<option value="${i}" ${laserStepSel===i?'selected':''}>${laserDossier.names[i]?escapeHtml(laserDossier.names[i]):'Pièce '+(i+1)}${laserDossier.qty[i]>1?' × '+laserDossier.qty[i]:''} — ${(r.bbox.maxX-r.bbox.minX).toFixed(1).replace('.',',')} × ${(r.bbox.maxY-r.bbox.minY).toFixed(1).replace('.',',')} mm, ép. ${r.step.thickness} mm</option>`).join('')}
         </select></div>
         ${laserStepResults.some(r=>r.error) ? `<div style="color:var(--danger);font-size:12px;margin-top:6px;">${laserStepResults.map((r,i)=>r.error?'Pièce '+(i+1)+' : '+escapeHtml(r.error):'').filter(Boolean).join('<br>')}</div>` : ''}` : ''}
         <div class="field" style="margin:10px 0 0;max-width:260px;"><label>Facteur K (pli)</label><input type="number" id="laser-k" step="0.01" min="0" max="0.5" value="${laserStepK}"></div>
@@ -4798,42 +4686,60 @@ function renderDecoupeLaser(){
   const openSuivi = document.getElementById('laser-open-suivi');
   if(openSuivi) openSuivi.onclick = ()=> document.querySelector('[data-tab="laserhist"]').click();
 
-  laserPlansBind();
   document.getElementById('laser-file').onchange = async (e)=>{
-    const file = e.target.files[0];
-    if(!file) return;
+    const files = Array.from(e.target.files||[]); e.target.value = '';
+    if(!files.length) return;
     try{
-      const text = await file.text();
-      const isStep = /\.(step|stp)$/i.test(file.name);
-      if(isStep){
-        laserStepModel = stepSheetParse(text);
-        laserPdf = { name:'', buf:null, clusters:null, error:'', loading:false };
-        laserStepSel = 'all';
-        laserStepBuild();
-        // épaisseur : on prend l'épaisseur du tableau de vitesses la plus proche de celle du STEP
-        const keys = Object.keys(LASER_PRESETS[laserParams.matiere]||{}).map(Number);
-        if(keys.length){
-          const near = keys.reduce((bst,k)=> Math.abs(k-laserResult.step.thickness) < Math.abs(bst-laserResult.step.thickness) ? k : bst, keys[0]);
-          laserParams.epaisseur = near; laserParams.vitesse = LASER_PRESETS[laserParams.matiere][near];
+      laserDossier = { fiche:null, plans:[], key:'', names:[], qty:[], warn:'' };
+      const cad = files.filter(f=>/\.(dxf|step|stp)$/i.test(f.name)), pdfs = files.filter(f=>/\.pdf$/i.test(f.name));
+      const file = cad.find(f=>/\.(step|stp)$/i.test(f.name)) || cad[0];
+      for(const f of pdfs){ const buf = await f.arrayBuffer(); const lib = await loadPdfJs(); const info = lpParsePdf(await lpPdfLines(lib, buf.slice(0)), f.name); if(info.kind==='fiche') laserDossier.fiche = info; else laserDossier.plans.push(info); }
+      laserDossier.key = (files[0] ? (String(files[0].name).match(/\d{6,}/)||[''])[0] : '');
+      if(file){
+        const text = await file.text();
+        const isStep = /\.(step|stp)$/i.test(file.name);
+        if(isStep){
+          laserStepModel = stepSheetParse(text);
+          laserPdf = { name:'', buf:null, clusters:null, error:'', loading:false };
+          laserStepSel = 'all';
+          // noms des pièces et quantités (nombre d'occurrences dans l'assemblage), sinon nomenclature du plan
+          const prod = (text.match(/PRODUCT\('[^']*','[^']*'/g)||[]).map(x=>/PRODUCT\('([^']*)'/.exec(x)[1].replace(/_+$/,'')); const n = laserStepModel.solids.length;
+          const names = prod.length>n ? prod.slice(prod.length-n) : prod; const occ = {};
+          (text.match(/NEXT_ASSEMBLY_USAGE_OCCURRENCE\('[^']*'/g)||[]).forEach(x=>{ const k = x.replace(/^[^']*'/,'').replace(/'$/,'').replace(/_*\.\d+$/,'').replace(/_+$/,''); occ[k] = (occ[k]||0)+1; });
+          const bom = (laserDossier.plans.find(p=>p.bom&&p.bom.length)||{}).bom || [];
+          laserDossier.names = names.map(x=>x.replace(/^[A-Z]?\d+_/,'')); laserDossier.qty = names.map((nm,i)=> occ[nm] || (bom.length===n ? bom[i].qte : 1));
+          laserStepBuild();
+          const keys = Object.keys(LASER_PRESETS[laserParams.matiere]||{}).map(Number);
+          if(keys.length){
+            const near = keys.reduce((bst,k)=> Math.abs(k-laserResult.step.thickness) < Math.abs(bst-laserResult.step.thickness) ? k : bst, keys[0]);
+            laserParams.epaisseur = near; laserParams.vitesse = LASER_PRESETS[laserParams.matiere][near];
+          }
+        }else{
+          laserStepModel = null; laserStepResults = [];
+          laserResult = analyzeDxfForLaser(text);
         }
+        laserFileName = files.map(f=>f.name).join(' + ');
+        laserDevis.prixKgMatiere = null;
+        laserDevis.reference = (laserDossier.key ? laserDossier.key+(laserDossier.fiche&&laserDossier.fiche.nom?' '+laserDossier.fiche.nom:'') : file.name.replace(/\.(dxf|step|stp)$/i,''));
+        laserDevis.qte = 1;
+        laserDossierApply();
+        const fe = laserDossier.fiche; if(fe && fe.ep && laserResult && laserResult.step && Math.abs(fe.ep-laserResult.step.thickness)>0.05) laserDossier.warn = 'Attention : épaisseur du STEP ('+laserResult.step.thickness+' mm) différente de la fiche ('+fe.ep+' mm). Épaisseur de la fiche retenue.';
+        toast(isStep ? 'STEP déplié'+(fe?' — matière et épaisseur lues dans la fiche':'') : 'Fichier DXF analysé');
       }else{
-        laserStepModel = null;
-        laserResult = analyzeDxfForLaser(text);
+        laserFileName = files.map(f=>f.name).join(' + ');
+        laserDossierApply();
+        toast(laserDossier.fiche ? 'Fiche pièce lue — ajoute le STEP ou le DXF pour le développé' : 'Aucun STEP ni DXF dans la sélection');
       }
-      laserFileName = file.name;
-      laserDevis.prixKgMatiere = null;
-      laserDevis.reference = file.name.replace(/\.(dxf|step|stp)$/i,'');
-      toast(isStep ? 'STEP déplié : développé calculé' : 'Fichier DXF analysé');
       renderDecoupeLaser();
     }catch(err){
       console.error(err);
-      toast('Impossible de lire ce fichier : ' + err.message);
+      toast('Impossible de lire ces fichiers : ' + err.message);
     }
   };
   const laserPdfIn = document.getElementById('laser-pdf');
   if(laserPdfIn) laserPdfIn.onchange = async (e)=>{ const f = e.target.files[0]; if(!f) return; laserPdf = { name:f.name, buf:null, clusters:null, error:'', loading:true }; renderDecoupeLaser(); await laserPdfLoad(f); renderDecoupeLaser(); };
   const laserPiece = document.getElementById('laser-piece');
-  if(laserPiece) laserPiece.onchange = ()=>{ laserStepSel = laserPiece.value==='all' ? 'all' : parseInt(laserPiece.value,10); try{ laserStepBuild(); }catch(err){ toast(err.message); } renderDecoupeLaser(); };
+  if(laserPiece) laserPiece.onchange = ()=>{ laserStepSel = laserPiece.value==='all' ? 'all' : parseInt(laserPiece.value,10); laserDevis.qte = laserStepSel==='all' ? 1 : (laserDossier.qty[laserStepSel]||1); try{ laserStepBuild(); }catch(err){ toast(err.message); } renderDecoupeLaser(); };
   const laserK = document.getElementById('laser-k');
   if(laserK) laserK.onchange = ()=>{
     const k = parseFloat(laserK.value);
