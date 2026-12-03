@@ -415,7 +415,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
-   v6.7 (03/12) [épaisseur lue conservée même sans préréglage] Devis découpe laser : sélection de plusieurs fichiers (STEP + fiche pièce PDF + plan PDF) — matière, épaisseur, quantités lues automatiquement, présentation inchangée
+   v6.7 (03/12) Devis laser : opérations de pliage (plis lus du STEP, réglage, taux presse) et de soudure [épaisseur lue conservée même sans préréglage] Devis découpe laser : sélection de plusieurs fichiers (STEP + fiche pièce PDF + plan PDF) — matière, épaisseur, quantités lues automatiquement, présentation inchangée
    v6.6 (03/12) Cintrage : rayon de cintrage modifiable cintre par cintre dans le tableau (recalcul LRA, tangentes, PDF)
    v6.5 (03/12) Cintrage : STEP avec tronçons en cylindres et cintres en surfaces B-spline (rayon de cintrage déduit de la tangente et de l'angle)
    v6.4 (03/12) Cintrage : export PDF (vues iso/face/dessus/côté, XYZ des intersections, tableau LRA longueur/rayon/angle/rotation)
@@ -3919,7 +3919,8 @@ function laserHistCsv(){
    DEVIS DÉCOUPE LASER — programme, prise en charge, matière, découpe, quantité ; export CSV
    (valeurs par défaut modifiables ; format CSV à adapter pour l'import Clipper)
 --------------------------------------------------------- */
-let laserDevis = { reference:'', client:'', qte:1, prixKgMatiere:null, programmeEur:30, priseEnChargeEur:0, tauxLaser:150, marge:0.25, baseMatiere:'reelle' };
+let laserDevis = { reference:'', client:'', qte:1, prixKgMatiere:null, programmeEur:30, priseEnChargeEur:0, tauxLaser:150, marge:0.25, baseMatiere:'reelle',
+  plisOverride:null, plisTauxH:60, plisReglageMin:15, plisMinParPli:0.5, soudMin:0, soudTauxH:50 };
 
 function laserDevisCompute(calc){
   const d = laserDevis;
@@ -3943,11 +3944,20 @@ function laserDevisCompute(calc){
     { code:'MAT', libelle:`Matière ${laserParams.matiere} ép. ${laserParams.epaisseur} mm — ${poidsUnit.toFixed(2).replace('.',',')} kg × ${prixKg.toFixed(2).replace('.',',')} €/kg (${useReelle?'surface réelle':'rectangle englobant'} ${(surface/100).toFixed(1).replace('.',',')} cm²)`, qte, pu:matiereUnit },
     { code:'LASER', libelle:'Découpe laser', qte, pu:laserUnit },
   ];
+  // Opérations de pliage et de soudure
+  const nbPlisAuto = laserResult.step && laserResult.step.plis ? laserResult.step.plis.length : 0;
+  const nbPlis = d.plisOverride!=null ? d.plisOverride : nbPlisAuto;
+  const pliUnit = nbPlis*(d.plisMinParPli||0)/60*(d.plisTauxH||0);
+  const pliReglage = (nbPlis>0 ? (d.plisReglageMin||0)/60*(d.plisTauxH||0) : 0);
+  if(nbPlis>0 && pliReglage>0) lignes.push({ code:'PLIREG', libelle:`Pliage — réglage presse (${d.plisReglageMin} min)`, qte:1, pu:pliReglage });
+  if(nbPlis>0 && pliUnit>0) lignes.push({ code:'PLI', libelle:`Pliage — ${nbPlis} pli${nbPlis>1?'s':''} × ${String(d.plisMinParPli).replace('.',',')} min`, qte, pu:pliUnit });
+  const soudUnit = (d.soudMin||0)/60*(d.soudTauxH||0);
+  if(soudUnit>0) lignes.push({ code:'SOUD', libelle:`Soudure — ${String(d.soudMin).replace('.',',')} min / pièce`, qte, pu:soudUnit });
   lignes.forEach(l=> l.total = l.qte*l.pu);
   const sousTotal = lignes.reduce((sum,l)=>sum+l.total,0);
   const margeEur = sousTotal*(d.marge||0);
   const totalHt = sousTotal + margeEur;
-  return { qte, largeur, hauteur, chute: surfRect-(surfReelle||0), surfReelle, surfRect, useReelle, poidsUnit, prixKg, tempsUnitMin, corrige: !!L, lignes, sousTotal, margeEur, totalHt, prixPiece: totalHt/qte };
+  return { nbPlis, nbPlisAuto, qte, largeur, hauteur, chute: surfRect-(surfReelle||0), surfReelle, surfRect, useReelle, poidsUnit, prixKg, tempsUnitMin, corrige: !!L, lignes, sousTotal, margeEur, totalHt, prixPiece: totalHt/qte };
 }
 
 function laserDevisCsv(dv){
@@ -4582,6 +4592,17 @@ function renderDecoupeLaser(){
           <div class="field"><label>Taux machine laser (€/h)</label><input type="number" step="1" min="0" id="ld-taux" value="${laserDevis.tauxLaser}"></div>
           <div class="field"><label>Marge (%)</label><input type="number" step="1" min="0" id="ld-marge" value="${Math.round((laserDevis.marge||0)*100)}"></div>
         </div>
+        <h4 style="font-size:12px;letter-spacing:.5px;margin:14px 0 8px;color:var(--ink-dim);text-transform:uppercase;">Pliage et soudure</h4>
+        <div class="grid3">
+          <div class="field"><label>Nombre de plis${laserResult.step?' (lu dans le STEP : '+dv.nbPlisAuto+')':''}</label><input type="number" min="0" step="1" id="ld-nbplis" value="${dv.nbPlis}"></div>
+          <div class="field"><label>Minutes par pli</label><input type="number" min="0" step="0.1" id="ld-minpli" value="${laserDevis.plisMinParPli}"></div>
+          <div class="field"><label>Réglage presse (min / série)</label><input type="number" min="0" step="1" id="ld-regpli" value="${laserDevis.plisReglageMin}"></div>
+        </div>
+        <div class="grid3">
+          <div class="field"><label>Taux presse plieuse (€/h)</label><input type="number" min="0" step="1" id="ld-tauxpli" value="${laserDevis.plisTauxH}"></div>
+          <div class="field"><label>Soudure (min / pièce, 0 = aucune)</label><input type="number" min="0" step="1" id="ld-soudmin" value="${laserDevis.soudMin}"></div>
+          <div class="field"><label>Taux soudeur (€/h)</label><input type="number" min="0" step="1" id="ld-tauxsoud" value="${laserDevis.soudTauxH}"></div>
+        </div>
         <div class="table-wrap">
           <table style="min-width:420px;">
             <thead><tr><th>Ligne</th><th>Quantité</th><th>Prix unitaire HT</th><th>Total HT</th></tr></thead>
@@ -4652,6 +4673,12 @@ function renderDecoupeLaser(){
     bind('ld-prixkg', v=> laserDevis.prixKgMatiere = (v.trim()!=='' && parseFloat(v)>=0) ? parseFloat(v) : null);
     bind('ld-base', v=> laserDevis.baseMatiere = v);
     bind('ld-taux', v=> laserDevis.tauxLaser = parseFloat(v)||0);
+    bind('ld-nbplis', v=> laserDevis.plisOverride = (v.trim()!=='' && parseInt(v)>=0) ? parseInt(v) : null);
+    bind('ld-minpli', v=> laserDevis.plisMinParPli = parseFloat(v)||0);
+    bind('ld-regpli', v=> laserDevis.plisReglageMin = parseFloat(v)||0);
+    bind('ld-tauxpli', v=> laserDevis.plisTauxH = parseFloat(v)||0);
+    bind('ld-soudmin', v=> laserDevis.soudMin = parseFloat(v)||0);
+    bind('ld-tauxsoud', v=> laserDevis.soudTauxH = parseFloat(v)||0);
     bind('ld-marge', v=> laserDevis.marge = (parseFloat(v)||0)/100);
     const csvDevis = document.getElementById('ld-csv');
     if(csvDevis) csvDevis.onclick = ()=>{
@@ -4722,7 +4749,7 @@ function renderDecoupeLaser(){
         laserFileName = files.map(f=>f.name).join(' + ');
         laserDevis.prixKgMatiere = null;
         laserDevis.reference = (laserDossier.key ? laserDossier.key+(laserDossier.fiche&&laserDossier.fiche.nom?' '+laserDossier.fiche.nom:'') : file.name.replace(/\.(dxf|step|stp)$/i,''));
-        laserDevis.qte = 1;
+        laserDevis.qte = 1; laserDevis.plisOverride = null;
         laserDossierApply();
         const fe = laserDossier.fiche; if(fe && fe.ep && laserResult && laserResult.step && Math.abs(fe.ep-laserResult.step.thickness)>0.05) laserDossier.warn = 'Attention : épaisseur du STEP ('+laserResult.step.thickness+' mm) différente de la fiche ('+fe.ep+' mm). Épaisseur de la fiche retenue.';
         toast(isStep ? 'STEP déplié'+(fe?' — matière et épaisseur lues dans la fiche':'') : 'Fichier DXF analysé');
@@ -4740,7 +4767,7 @@ function renderDecoupeLaser(){
   const laserPdfIn = document.getElementById('laser-pdf');
   if(laserPdfIn) laserPdfIn.onchange = async (e)=>{ const f = e.target.files[0]; if(!f) return; laserPdf = { name:f.name, buf:null, clusters:null, error:'', loading:true }; renderDecoupeLaser(); await laserPdfLoad(f); renderDecoupeLaser(); };
   const laserPiece = document.getElementById('laser-piece');
-  if(laserPiece) laserPiece.onchange = ()=>{ laserStepSel = laserPiece.value==='all' ? 'all' : parseInt(laserPiece.value,10); laserDevis.qte = laserStepSel==='all' ? 1 : (laserDossier.qty[laserStepSel]||1); try{ laserStepBuild(); }catch(err){ toast(err.message); } renderDecoupeLaser(); };
+  if(laserPiece) laserPiece.onchange = ()=>{ laserStepSel = laserPiece.value==='all' ? 'all' : parseInt(laserPiece.value,10); laserDevis.plisOverride = null; laserDevis.qte = laserStepSel==='all' ? 1 : (laserDossier.qty[laserStepSel]||1); try{ laserStepBuild(); }catch(err){ toast(err.message); } renderDecoupeLaser(); };
   const laserK = document.getElementById('laser-k');
   if(laserK) laserK.onchange = ()=>{
     const k = parseFloat(laserK.value);
