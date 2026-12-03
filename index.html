@@ -415,6 +415,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
+   v6.6 (03/12) Cintrage : rayon de cintrage modifiable cintre par cintre dans le tableau (recalcul LRA, tangentes, PDF)
    v6.5 (03/12) Cintrage : STEP avec tronçons en cylindres et cintres en surfaces B-spline (rayon de cintrage déduit de la tangente et de l'angle)
    v6.4 (03/12) Cintrage : export PDF (vues iso/face/dessus/côté, XYZ des intersections, tableau LRA longueur/rayon/angle/rotation)
    v6.3 (02/12) Cintrage : lecture d'un plan PDF vectoriel (3 vues, axe en traits mixtes) en plus du STEP — coordonnées cartésiennes des intersections, rayons, LRA comparée à celle du plan
@@ -430,7 +431,7 @@ let currentTab = 'inventaire';
    v5.2 (19/11) STEP : nombre de plis calculé (plis distincts, pièces cumulées) et affiché dans les résultats
    v5.1 (19/11) STEP à plusieurs pièces (sélection ou somme), épaisseur lue sur la face opposée, K par défaut 0,35 validé sur un plan CATIA
    v5.0 (19/11) Nouvel onglet Cintrage « Tube cintré (STEP) » (viewer 3D, points d'intersection, LRA, export Excel) ; Découpe laser : lecture STEP de tôle pliée avec calcul du développé (facteur K) */
-const APP_VERSION = '6.5';
+const APP_VERSION = '6.6';
 const APP_VERSION_DATE = '03/12/2026';
 
 /* ---------------------------------------------------------
@@ -1822,7 +1823,7 @@ function renderNestResult(result){
    les sommets (et les deux extrémités) de la ligne brisée théorique, puis on calcule la LRA
    (longueur rectiligne développée = droites + arcs).
 --------------------------------------------------------- */
-let cintrage = { fileName:'', raw:null, base:null, sel:0, inverse:false, adjStart:0, adjEnd:0, error:'', wire:null, rayonImpose:null, view:{ yaw:-0.7, pitch:0.45, zoom:1 } };
+let cintrage = { fileName:'', raw:null, base:null, sel:0, inverse:false, adjStart:0, adjEnd:0, error:'', wire:null, rayonImpose:null, rayons:[], view:{ yaw:-0.7, pitch:0.45, zoom:1 } };
 
 const v3 = {
   sub:(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]],
@@ -2434,7 +2435,8 @@ function cintrageMetrics(raw, rImpose){
   const bends = [];
   for(let i=1;i<=n;i++){
     const th = Math.acos(Math.max(-1, Math.min(1, v3.dot(dirs[i-1],dirs[i]))));
-    const R = rImpose>0 ? rImpose : raw.radii[i-1];
+    const Rp = cintrage.rayons && cintrage.rayons[i-1]>0 ? cintrage.rayons[i-1] : null; // rayon saisi pour ce cintre
+    const R = Rp ? Rp : (rImpose>0 ? rImpose : raw.radii[i-1]);
     bends.push({ i, th, deg: th*180/Math.PI, R, T: R*Math.tan(th/2), arc: R*th, B: null });
   }
   for(let i=2;i<=n;i++){
@@ -3105,12 +3107,13 @@ function renderCintrage(){
 
     ${m ? `
     <h3 style="font-family:var(--display);font-size:14px;letter-spacing:.3px;margin:22px 0 10px;color:var(--ink-dim);">Points d'intersection</h3>
+    <div style="font-size:12px;color:var(--ink-dim);margin:-4px 0 8px;">Les rayons de la colonne « Rayon » sont modifiables cintre par cintre : la LRA, les tangentes et le PDF se recalculent. <button class="btn" id="cint-rk-reset" style="padding:2px 8px;font-size:11px;">Rétablir les rayons du fichier</button></div>
     <div class="table-wrap"><table style="min-width:640px;">
       <thead><tr><th>Point</th><th>X</th><th>Y</th><th>Z</th><th>Angle (°)</th><th>Rayon</th><th>Tangente</th><th>Droite suivante</th><th>Arc</th></tr></thead>
       <tbody>${m.points.map((p,i)=>{
         const b = (i>=1 && i<=m.bends.length) ? m.bends[i-1] : null;
         const s = i<m.straights.length ? m.straights[i] : null;
-        return `<tr><td>${i===0?'Départ':(b?'P'+i:'Fin')}</td><td>${cintrageFmt(p[0],2)}</td><td>${cintrageFmt(p[1],2)}</td><td>${cintrageFmt(p[2],2)}</td><td>${b?cintrageFmt(b.deg,2):''}</td><td>${b?cintrageFmt(b.R,2):''}</td><td>${b?cintrageFmt(b.T,2):''}</td><td>${s?cintrageFmt(s.len,2):''}</td><td>${b?cintrageFmt(b.arc,2):''}</td></tr>`;
+        return `<tr><td>${i===0?'Départ':(b?'P'+i:'Fin')}</td><td>${cintrageFmt(p[0],2)}</td><td>${cintrageFmt(p[1],2)}</td><td>${cintrageFmt(p[2],2)}</td><td>${b?cintrageFmt(b.deg,2):''}</td><td>${b?`<input type="number" step="0.1" min="0" class="cint-rk" data-k="${i-1}" value="${Math.round(b.R*100)/100}" style="width:76px;text-align:right;${cintrage.rayons[i-1]>0?'border-color:var(--accent,#c0392b);':''}">`:''}</td><td>${b?cintrageFmt(b.T,2):''}</td><td>${s?cintrageFmt(s.len,2):''}</td><td>${b?cintrageFmt(b.arc,2):''}</td></tr>`;
       }).join('')}</tbody>
     </table></div>
     <div style="font-size:12px;color:var(--ink-dim);margin:8px 0 18px;">Coordonnées dans le repère du fichier STEP (mm). « Droite suivante » = longueur droite entre la fin du cintre précédent et le début du suivant. LRA = ${cintrageFmt(m.sumStraight,2)} (droites) + ${cintrageFmt(m.sumArc,2)} (arcs) = <b>${cintrageFmt(m.LRA,2)} mm</b>.</div>
@@ -3171,7 +3174,7 @@ function renderCintrage(){
   document.getElementById('cint-file').onchange = async (e)=>{
     const file = e.target.files[0];
     if(!file) return;
-    cintrage.fileName = file.name; cintDevis.reference = file.name.replace(/\.(step|stp|pdf)$/i,''); cintrage.raw = null; cintrage.base = null; cintrage.error = ''; cintrage.wire = null; cintrage.rayonImpose = null; cintrage.pdf = null;
+    cintrage.fileName = file.name; cintDevis.reference = file.name.replace(/\.(step|stp|pdf)$/i,''); cintrage.raw = null; cintrage.base = null; cintrage.error = ''; cintrage.wire = null; cintrage.rayonImpose = null; cintrage.rayons = []; cintrage.pdf = null;
     try{
       if(/\.pdf$/i.test(file.name)){
         const buf = await file.arrayBuffer(); const lib = await loadPdfJs(); const sub = await pdfSubpaths(lib, buf.slice(0));
@@ -3197,8 +3200,10 @@ function renderCintrage(){
     renderCintrage();
   };
   [['cp-scale','scale'],['cp-od','OD'],['cp-ep','Ep']].forEach(([id,k])=>{ const el = document.getElementById(id); if(el) el.onchange = ()=>{ const v = parseFloat(el.value); cintrage.pdf.ov[k] = v>0 ? v : null; try{ cintrage.base = [tpBuildRaw(cintrage.pdf.rec, cintrage.pdf.tx, cintrage.pdf.ov)]; cintrageRebuild(); cintrage.error = ''; }catch(err){ cintrage.error = err.message; } renderCintrage(); }; });
-  const csel = document.getElementById('cint-sel'); if(csel) csel.onchange = ()=>{ cintrage.sel = +csel.value; cintrageRebuild(); renderCintrage(); };
-  const cinv = document.getElementById('cint-inv'); if(cinv) cinv.onchange = ()=>{ cintrage.inverse = cinv.checked; cintrageRebuild(); renderCintrage(); };
+  document.querySelectorAll('.cint-rk').forEach(el=>{ el.onchange = ()=>{ const v = parseFloat(String(el.value).replace(',','.')); const k = +el.dataset.k; cintrage.rayons[k] = v>0 ? v : null; renderCintrage(); }; });
+  const crst = document.getElementById('cint-rk-reset'); if(crst) crst.onclick = ()=>{ cintrage.rayons = []; cintrage.rayonImpose = null; renderCintrage(); };
+  const csel = document.getElementById('cint-sel'); if(csel) csel.onchange = ()=>{ cintrage.sel = +csel.value; cintrage.rayons = []; cintrageRebuild(); renderCintrage(); };
+  const cinv = document.getElementById('cint-inv'); if(cinv) cinv.onchange = ()=>{ cintrage.inverse = cinv.checked; cintrage.rayons = (cintrage.rayons||[]).slice().reverse(); cintrageRebuild(); renderCintrage(); };
   [['cint-adj0','adjStart'],['cint-adj1','adjEnd']].forEach(([id,k])=>{ const el = document.getElementById(id); if(el) el.onchange = ()=>{ cintrage[k] = parseFloat(el.value)||0; cintrageRebuild(); renderCintrage(); }; });
   const rayon = document.getElementById('cint-rayon');
   if(rayon) rayon.onchange = ()=>{ const v = parseFloat(rayon.value); cintrage.rayonImpose = v>0 ? v : null; renderCintrage(); };
