@@ -386,7 +386,46 @@ const DEFAULT_MATIERES = [
   { nom:'42CMD8', densite:7.85, prixKg:4, outillage:true },
 ];
 let settings = { paletteStart: 1, defaultLongueur: 1000, defaultLargeur: 1000, defaultEpaisseur: 1, defaultMatiere: 'Acier', defaultSeuil: 1,
-  matieres: DEFAULT_MATIERES.map(m=>Object.assign({}, m)) };
+  matieres: DEFAULT_MATIERES.map(m=>Object.assign({}, m)), outillage:null };
+
+
+/* ---- Outillage de cintrage (galets Macri / Addison) — modifiable dans Paramètres ---- */
+function outParse(str){ return str.split(';').map(x=>{ const [d,r]=x.split(':'); return { d:parseFloat(d), r:r.split(',').map(Number) }; }); }
+function outillageDefaut(){
+  return {
+    macri: outParse("4:30;6:25,40;6.5:20;8:30;9.54:20;10:15,20,30,35,40,66,68.5;12:17,25,30,35,44.5;13:42;13.5:50;14:21,22,25,42.5;15:30,35;16:26,30,50;17:40;18:30,31.5,40,56.5,60.5,70;19:40;20:30,42.5,50,60;21.3:41,80;22:45,65,75,120;25:40,50,68,120;26.9:35,42.5,75,120;28:50,60;30:50,58,60,80,100;32:50,60,80;33.7:50,70,140;35:60,70,93,140;38:60,135;40:50,60,80;42:95,110,140;45:90;48.3:90;50:85,120,200;55:85,90;60:120;63.5:130"),
+    addison: outParse("38:90;40:60;42:60,90,120;45:60,65,90,110;48.3:75;50:75,85;55:80,90,110;60:100,110;70:110"),
+    profils: [
+      ['Carré 20 x 20',20,20,50],['Carré 25 x 25',25,25,50],['Carré 25 x 25',25,25,85.5],['Rectangle 20 x 35',20,35,45],['Carré 35 x 35',35,35,85],
+      ['Carré 30 x 30',30,30,155],['Carré 50 x 50',50,50,137],['Carré 30 x 30',30,30,60],['Rectangle 40 x 20',40,20,17],['Rectangle 40 x 20',40,20,20],['Carré 30 x 30',30,30,100]
+    ].map(a=>({ nom:a[0], w:a[1], h:a[2], rInt:a[3], rAxe: a[3]+Math.min(a[1],a[2])/2, note:'Macri' }))
+  };
+}
+function outNorm(o){
+  const d = outillageDefaut(); if(!o || typeof o!=='object') return d;
+  const lst = a => Array.isArray(a) ? a.map(x=>({ d:Number(x.d)||0, r:(Array.isArray(x.r)?x.r:[]).map(Number).filter(v=>v>0) })).filter(x=>x.d>0) : null;
+  const pr = Array.isArray(o.profils) ? o.profils.map(x=>({ nom:String(x.nom||''), w:Number(x.w)||0, h:Number(x.h)||0, rInt:Number(x.rInt)||0, rAxe:Number(x.rAxe)||0, note:String(x.note||'') })).filter(x=>x.w>0&&x.h>0) : null;
+  return { macri: lst(o.macri)||d.macri, addison: lst(o.addison)||d.addison, profils: pr||d.profils };
+}
+// Rayons (à l'axe) disponibles pour le tube lu : [{ rayon, outil }] triés
+function cintrageOutilRadii(raw){
+  const o = outNorm(settings.outillage), res = [];
+  if(!raw) return res;
+  if(raw.section){
+    const a = Math.min(raw.section.w, raw.section.h), b = Math.max(raw.section.w, raw.section.h);
+    o.profils.forEach(p=>{ const pa = Math.min(p.w,p.h), pb = Math.max(p.w,p.h); if(Math.abs(pa-a)<0.8 && Math.abs(pb-b)<0.8) res.push({ rayon:p.rAxe, outil:'Macri '+p.nom+' R'+String(p.rInt).replace('.',',')+' int' }); });
+  }else if(raw.OD>0){
+    o.macri.forEach(x=>{ if(Math.abs(x.d-raw.OD)<0.35) x.r.forEach(r=>res.push({ rayon:r, outil:'Macri Ø'+String(x.d).replace('.',',')+' R'+String(r).replace('.',',') })); });
+    o.addison.forEach(x=>{ if(Math.abs(x.d-raw.OD)<0.35) x.r.forEach(r=>res.push({ rayon:r, outil:'Addison Ø'+String(x.d).replace('.',',')+' R'+String(r).replace('.',',') })); });
+  }
+  return res.sort((p,q)=>p.rayon-q.rayon);
+}
+function cintrageOutilFor(raw, R){ return cintrageOutilRadii(raw).find(x=>Math.abs(x.rayon-R)<0.06) || null; }
+function cintrageOutilNearest(raw, R){ // rayon d'outillage le plus proche (à ±30 % maximum)
+  const L = cintrageOutilRadii(raw); if(!L.length) return null;
+  const b = L.reduce((m,x)=>Math.abs(x.rayon-R)<Math.abs(m.rayon-R)?x:m, L[0]);
+  return Math.abs(b.rayon-R) <= 0.3*R ? b : null;
+}
 
 function getMatieres(){
   return (settings.matieres && settings.matieres.length) ? settings.matieres : DEFAULT_MATIERES;
@@ -415,6 +454,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
+   v6.8 (11/12) Outillage de cintrage (galets Macri / Addison) dans Paramètres ; onglet Cintrage : rayons disponibles, calage sur l'outil le plus proche, colonne Outil (tableau et PDF)
    v6.7 (03/12) Devis laser : temps de découpe estimé (non corrigé) pour le prix ; opérations de pliage (plis lus du STEP, réglage, taux presse) et de soudure [épaisseur lue conservée même sans préréglage] Devis découpe laser : sélection de plusieurs fichiers (STEP + fiche pièce PDF + plan PDF) — matière, épaisseur, quantités lues automatiquement, présentation inchangée
    v6.6 (03/12) Cintrage : rayon de cintrage modifiable cintre par cintre dans le tableau (recalcul LRA, tangentes, PDF)
    v6.5 (03/12) Cintrage : STEP avec tronçons en cylindres et cintres en surfaces B-spline (rayon de cintrage déduit de la tangente et de l'angle)
@@ -432,8 +472,8 @@ let currentTab = 'inventaire';
    v5.2 (19/11) STEP : nombre de plis calculé (plis distincts, pièces cumulées) et affiché dans les résultats
    v5.1 (19/11) STEP à plusieurs pièces (sélection ou somme), épaisseur lue sur la face opposée, K par défaut 0,35 validé sur un plan CATIA
    v5.0 (19/11) Nouvel onglet Cintrage « Tube cintré (STEP) » (viewer 3D, points d'intersection, LRA, export Excel) ; Découpe laser : lecture STEP de tôle pliée avec calcul du développé (facteur K) */
-const APP_VERSION = '6.7';
-const APP_VERSION_DATE = '03/12/2026';
+const APP_VERSION = '6.8';
+const APP_VERSION_DATE = '11/12/2026';
 
 /* ---------------------------------------------------------
    🔧 CONFIGURATION — collez ici les valeurs de votre projet Firebase
@@ -543,6 +583,7 @@ async function loadData(){
           matieres: (Array.isArray(d.matieres) && d.matieres.length)
             ? d.matieres.map(m=>({ nom: String(m.nom||''), densite: Number(m.densite)||0, prixKg: Number(m.prixKg)||0, outillage: !!m.outillage }))
             : DEFAULT_MATIERES.map(m=>Object.assign({}, m)),
+          outillage: outNorm(d.outillage),
         };
       }
       if(done>=TOTAL) renderLiveSafe();
@@ -1380,9 +1421,11 @@ let scanNotFoundCode = null;
 
 let matieresDraft = null; // copie de travail du tableau des matières (modifiée avant enregistrement)
 
+let outDraft = null;
 function renderParametres(){
   const view = document.getElementById('view');
   if(!matieresDraft) matieresDraft = getMatieres().map(m=>Object.assign({}, m));
+  if(!outDraft) outDraft = JSON.parse(JSON.stringify(outNorm(settings.outillage)));
   view.innerHTML = `
     <header class="page">
       <div>
@@ -1438,7 +1481,25 @@ function renderParametres(){
         <button class="btn primary" id="mat-save">Enregistrer les matières</button>
       </div>
     </div>
+
+    <div class="modal" style="max-width:860px;margin:24px 0 0;box-shadow:none;">
+      <h3 style="font-family:var(--display);font-size:15px;margin:0 0 6px;">Outillage de cintrage — rayons disponibles</h3>
+      <div style="font-size:12px;color:var(--ink-dim);margin-bottom:12px;">Galets numériques Macri et Addison. L'onglet Cintrage propose ces rayons et cale le rayon lu dans le fichier sur le plus proche (à ±30 %). Rayons à l'axe, en mm, séparés par des virgules.</div>
+      ${[['macri','Macri — tubes ronds'],['addison','Addison — tubes ronds']].map(([k,t])=>`
+      <h4 style="font-size:12px;letter-spacing:.5px;margin:14px 0 6px;color:var(--ink-dim);text-transform:uppercase;">${t}</h4>
+      <div class="table-wrap"><table style="min-width:480px;"><thead><tr><th>Ø tube (mm)</th><th>Rayons (mm)</th><th></th></tr></thead><tbody>
+        ${outDraft[k].map((x,i)=>`<tr><td><input type="number" step="0.01" min="0" data-out="${k}" data-i="${i}" data-f="d" value="${x.d}" style="width:90px;"></td><td><input type="text" data-out="${k}" data-i="${i}" data-f="r" value="${x.r.join(', ')}" style="width:100%;min-width:260px;"></td><td><button class="btn ghost" data-out-del="${k}:${i}">✕</button></td></tr>`).join('')}
+      </tbody></table></div>
+      <div class="modal-actions" style="justify-content:flex-start;"><button class="btn small" data-out-add="${k}">+ Ajouter un diamètre</button></div>`).join('')}
+      <h4 style="font-size:12px;letter-spacing:.5px;margin:14px 0 6px;color:var(--ink-dim);text-transform:uppercase;">Macri — carrés et rectangles</h4>
+      <div class="table-wrap"><table style="min-width:640px;"><thead><tr><th>Section</th><th>L (mm)</th><th>l (mm)</th><th>R int (mm)</th><th>R à l'axe (mm)</th><th></th></tr></thead><tbody>
+        ${outDraft.profils.map((x,i)=>`<tr><td><input type="text" data-outp="${i}" data-f="nom" value="${escapeHtml(x.nom)}" style="width:150px;"></td>${['w','h','rInt','rAxe'].map(f=>`<td><input type="number" step="0.1" min="0" data-outp="${i}" data-f="${f}" value="${x[f]}" style="width:80px;"></td>`).join('')}<td><button class="btn ghost" data-outp-del="${i}">✕</button></td></tr>`).join('')}
+      </tbody></table></div>
+      <div style="font-size:11px;color:var(--ink-dim);margin-top:6px;">« R à l'axe » = R int + demi-côté de cintrage. Pour les rectangles il est calculé sur le petit côté : ajuste-le selon le sens de cintrage.</div>
+      <div class="modal-actions" style="justify-content:flex-start;"><button class="btn small" id="outp-add">+ Ajouter une section</button><button class="btn primary" id="out-save">Enregistrer l'outillage</button><button class="btn" id="out-reset">Rétablir la liste d'origine</button></div>
+    </div>
   `;
+
 
   document.querySelectorAll('[data-mat]').forEach(inp=>{
     inp.onchange = (e)=>{
@@ -1460,6 +1521,22 @@ function renderParametres(){
     await saveSettings();
     toast('Matières enregistrées');
     renderParametres();
+  };
+
+
+  document.querySelectorAll('[data-out]').forEach(inp=>{ inp.onchange = ()=>{ const x = outDraft[inp.dataset.out][+inp.dataset.i];
+    if(inp.dataset.f==='d') x.d = parseFloat(String(inp.value).replace(',','.'))||0; else x.r = String(inp.value).split(/[,;\s]+/).map(v=>parseFloat(v.replace(',','.'))).filter(v=>v>0); }; });
+  document.querySelectorAll('[data-outp]').forEach(inp=>{ inp.onchange = ()=>{ const x = outDraft.profils[+inp.dataset.outp], f = inp.dataset.f;
+    if(f==='nom') x.nom = inp.value.trim(); else { x[f] = parseFloat(String(inp.value).replace(',','.'))||0; if(f==='rInt'||f==='w'||f==='h') x.rAxe = Math.round((x.rInt+Math.min(x.w,x.h)/2)*10)/10; } if(f!=='nom' && f!=='rAxe') renderParametres(); }; });
+  document.querySelectorAll('[data-out-del]').forEach(b=>{ b.onclick = ()=>{ const [k,i] = b.dataset.outDel.split(':'); outDraft[k].splice(+i,1); renderParametres(); }; });
+  document.querySelectorAll('[data-out-add]').forEach(b=>{ b.onclick = ()=>{ outDraft[b.dataset.outAdd].push({ d:0, r:[] }); renderParametres(); }; });
+  document.querySelectorAll('[data-outp-del]').forEach(b=>{ b.onclick = ()=>{ outDraft.profils.splice(+b.dataset.outpDel,1); renderParametres(); }; });
+  document.getElementById('outp-add').onclick = ()=>{ outDraft.profils.push({ nom:'Carré 20 x 20', w:20, h:20, rInt:50, rAxe:60, note:'' }); renderParametres(); };
+  document.getElementById('out-reset').onclick = ()=>{ outDraft = outillageDefaut(); renderParametres(); };
+  document.getElementById('out-save').onclick = async ()=>{
+    settings.outillage = outNorm({ macri: outDraft.macri.filter(x=>x.d>0), addison: outDraft.addison.filter(x=>x.d>0), profils: outDraft.profils.filter(x=>x.w>0&&x.h>0) });
+    settings.outillage.macri.sort((a,b)=>a.d-b.d); settings.outillage.addison.sort((a,b)=>a.d-b.d);
+    outDraft = null; await saveSettings(); toast('Outillage enregistré'); renderParametres();
   };
 
   document.getElementById('save-settings').onclick = async ()=>{
@@ -1824,7 +1901,7 @@ function renderNestResult(result){
    les sommets (et les deux extrémités) de la ligne brisée théorique, puis on calcule la LRA
    (longueur rectiligne développée = droites + arcs).
 --------------------------------------------------------- */
-let cintrage = { fileName:'', raw:null, base:null, sel:0, inverse:false, adjStart:0, adjEnd:0, error:'', wire:null, rayonImpose:null, rayons:[], view:{ yaw:-0.7, pitch:0.45, zoom:1 } };
+let cintrage = { fileName:'', raw:null, base:null, sel:0, inverse:false, adjStart:0, adjEnd:0, error:'', wire:null, rayonImpose:null, rayons:[], snapOutil:true, view:{ yaw:-0.7, pitch:0.45, zoom:1 } };
 
 const v3 = {
   sub:(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]],
@@ -2437,8 +2514,11 @@ function cintrageMetrics(raw, rImpose){
   for(let i=1;i<=n;i++){
     const th = Math.acos(Math.max(-1, Math.min(1, v3.dot(dirs[i-1],dirs[i]))));
     const Rp = cintrage.rayons && cintrage.rayons[i-1]>0 ? cintrage.rayons[i-1] : null; // rayon saisi pour ce cintre
-    const R = Rp ? Rp : (rImpose>0 ? rImpose : raw.radii[i-1]);
-    bends.push({ i, th, deg: th*180/Math.PI, R, T: R*Math.tan(th/2), arc: R*th, B: null });
+    let R = Rp ? Rp : (rImpose>0 ? rImpose : raw.radii[i-1]);
+    let outil = null, snapped = false;
+    if(!Rp && !(rImpose>0) && cintrage.snapOutil!==false){ const nr = cintrageOutilNearest(raw, R); if(nr){ if(Math.abs(nr.rayon-R)>0.06) snapped = true; R = nr.rayon; } }
+    outil = cintrageOutilFor(raw, R);
+    bends.push({ i, th, deg: th*180/Math.PI, R, outil: outil?outil.outil:null, snapped, Rfile: raw.radii[i-1], T: R*Math.tan(th/2), arc: R*th, B: null });
   }
   for(let i=2;i<=n;i++){
     const n1 = v3.cross(dirs[i-2],dirs[i-1]), n2 = v3.cross(dirs[i-1],dirs[i]);
@@ -2546,7 +2626,7 @@ function cintrageReportHtml(m, raw){
   const rows = m.points.map((p,i)=>{ const b = (i>=1 && i<=nb) ? m.bends[i-1] : null; const st = i<m.straights.length ? m.straights[i].len : null;
     return `<tr><td>${i===0?'Départ':(b?'P'+i:'Fin')}</td><td>${f(p[0],2)}</td><td>${f(p[1],2)}</td><td>${f(p[2],2)}</td></tr>`; }).join('');
   const lraRows = m.straights.map((st,j)=>{ const b = j<nb ? m.bends[j] : null;
-    return `<tr><td>${j+1}</td><td>${f(st.len,2)}</td><td>${b?f(b.R,2):''}</td><td>${b?f(b.deg,2):''}</td><td>${b&&b.B!=null?f(b.B,2):(b&&j===0?'0,00':'')}</td><td>${b?f(b.arc,2):''}</td></tr>`; }).join('');
+    return `<tr><td>${j+1}</td><td>${f(st.len,2)}</td><td>${b?f(b.R,2):''}</td><td>${b?escapeHtml(b.outil||'hors outillage'):''}</td><td>${b?f(b.deg,2):''}</td><td>${b&&b.B!=null?f(b.B,2):(b&&j===0?'0,00':'')}</td><td>${b?f(b.arc,2):''}</td></tr>`; }).join('');
   const sec = cintSecLabel(raw) + (raw.section ? '' : (raw.ID!=null ? ' · paroi '+f((raw.OD-raw.ID)/2,1) : ''));
   const planTxt = raw.fromPdf && raw.planLra ? ` · LRA indiquée sur le plan : ${f(raw.planLra,1)} mm (écart ${f(m.LRA-raw.planLra,1)} mm)` : '';
   return `<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>Cintrage ${esc(ref)}</title><style>
@@ -2559,7 +2639,7 @@ function cintrageReportHtml(m, raw){
     <div class="kpi"><div><b>${f(m.LRA,1)} mm</b><span>LRA (longueur développée)${esc(planTxt)}</span></div><div><b>${nb}</b><span>cintrage${nb>1?'s':''}</span></div><div><b>${esc(sec)}</b><span>section</span></div><div><b>${f(m.sumStraight,1)} / ${f(m.sumArc,1)}</b><span>droits / arcs (mm)</span></div></div>
     <div class="grid">${imgs}</div>
     <h2>Coordonnées X Y Z des intersections des lignes droites (mm)</h2><table style="width:60%"><thead><tr><th>Point</th><th>X (mm)</th><th>Y (mm)</th><th>Z (mm)</th></tr></thead><tbody>${rows}</tbody></table>
-    <h2>Tableau LRA — Longueur · Rayon · Angle</h2><table><thead><tr><th>N°</th><th>Longueur droite L (mm)</th><th>Rayon R (mm)</th><th>Angle A (°)</th><th>Rotation plan B (°)</th><th>Arc développé (mm)</th></tr></thead><tbody>${lraRows}<tr><td>Total</td><td>${f(m.sumStraight,2)}</td><td></td><td></td><td></td><td>${f(m.sumArc,2)}</td></tr></tbody></table>
+    <h2>Tableau LRA — Longueur · Rayon · Angle</h2><table><thead><tr><th>N°</th><th>Longueur droite L (mm)</th><th>Rayon R (mm)</th><th>Outil</th><th>Angle A (°)</th><th>Rotation plan B (°)</th><th>Arc développé (mm)</th></tr></thead><tbody>${lraRows}<tr><td>Total</td><td>${f(m.sumStraight,2)}</td><td></td><td></td><td></td><td></td><td>${f(m.sumArc,2)}</td></tr></tbody></table>
     <div style="margin-top:6px;font-size:13px;"><b>LRA = ${f(m.LRA,2)} mm</b></div>
     <div class="foot">Points = intersections des lignes moyennes (axes) ; coordonnées en mm. LRA = somme des longueurs droites + somme des arcs (rayon × angle).${raw.fromPdf ? ' Coordonnées relevées sur le plan PDF (échelle ×'+f(raw.pdfScale,2)+'), relatives au point de départ.' : ''}${cintrage.rayonImpose ? ' Rayon imposé : '+f(cintrage.rayonImpose,1)+' mm.' : ''}</div>
     </body></html>`;
@@ -3092,6 +3172,7 @@ function renderCintrage(){
         <div class="field"><label>Prolonger (+) / raccourcir (−) le départ (mm)</label><input type="number" step="0.1" id="cint-adj0" value="${cintrage.adjStart||''}" placeholder="0"></div>
         <div class="field"><label>Prolonger (+) / raccourcir (−) la fin (mm)</label><input type="number" step="0.1" id="cint-adj1" value="${cintrage.adjEnd||''}" placeholder="0"></div>
       </div>
+      ${(()=>{ const L = cintrageOutilRadii(cintrage.raw); return `<div style="font-size:12px;color:var(--ink-dim);margin-bottom:10px;line-height:1.6;"><label style="display:flex;gap:6px;align-items:center;"><input type="checkbox" id="cint-snap" ${cintrage.snapOutil!==false?'checked':''}> Caler les rayons sur l'outillage disponible (Paramètres)</label>${L.length?`Rayons disponibles pour ce tube : <b style="color:var(--ink);">${[...new Set(L.map(x=>String(x.rayon).replace('.',',')))].join(' · ')}</b> mm`:`<span style="color:var(--danger);">Aucun galet référencé pour ce tube dans l'outillage (ajoute-le dans Paramètres).</span>`}<datalist id="cint-rlist">${L.map(x=>`<option value="${x.rayon}">${escapeHtml(x.outil)}</option>`).join('')}</datalist></div>`; })()}
       <label style="font-size:12px;color:var(--ink-dim);display:flex;gap:6px;align-items:center;margin-bottom:12px;"><input type="checkbox" id="cint-inv" ${cintrage.inverse?'checked':''}> Inverser le sens (partir de l'autre extrémité)</label>
       ${m.negative ? `<div style="color:var(--danger);font-size:12px;margin-bottom:8px;">Attention : avec ce rayon, une longueur droite devient négative (cintres trop rapprochés).</div>` : ''}
       ` : ''}
@@ -3110,11 +3191,11 @@ function renderCintrage(){
     <h3 style="font-family:var(--display);font-size:14px;letter-spacing:.3px;margin:22px 0 10px;color:var(--ink-dim);">Points d'intersection</h3>
     <div style="font-size:12px;color:var(--ink-dim);margin:-4px 0 8px;">Les rayons de la colonne « Rayon » sont modifiables cintre par cintre : la LRA, les tangentes et le PDF se recalculent. <button class="btn" id="cint-rk-reset" style="padding:2px 8px;font-size:11px;">Rétablir les rayons du fichier</button></div>
     <div class="table-wrap"><table style="min-width:640px;">
-      <thead><tr><th>Point</th><th>X</th><th>Y</th><th>Z</th><th>Angle (°)</th><th>Rayon</th><th>Tangente</th><th>Droite suivante</th><th>Arc</th></tr></thead>
+      <thead><tr><th>Point</th><th>X</th><th>Y</th><th>Z</th><th>Angle (°)</th><th>Rayon</th><th>Outil</th><th>Tangente</th><th>Droite suivante</th><th>Arc</th></tr></thead>
       <tbody>${m.points.map((p,i)=>{
         const b = (i>=1 && i<=m.bends.length) ? m.bends[i-1] : null;
         const s = i<m.straights.length ? m.straights[i] : null;
-        return `<tr><td>${i===0?'Départ':(b?'P'+i:'Fin')}</td><td>${cintrageFmt(p[0],2)}</td><td>${cintrageFmt(p[1],2)}</td><td>${cintrageFmt(p[2],2)}</td><td>${b?cintrageFmt(b.deg,2):''}</td><td>${b?`<input type="number" step="0.1" min="0" class="cint-rk" data-k="${i-1}" value="${Math.round(b.R*100)/100}" style="width:76px;text-align:right;${cintrage.rayons[i-1]>0?'border-color:var(--accent,#c0392b);':''}">`:''}</td><td>${b?cintrageFmt(b.T,2):''}</td><td>${s?cintrageFmt(s.len,2):''}</td><td>${b?cintrageFmt(b.arc,2):''}</td></tr>`;
+        return `<tr><td>${i===0?'Départ':(b?'P'+i:'Fin')}</td><td>${cintrageFmt(p[0],2)}</td><td>${cintrageFmt(p[1],2)}</td><td>${cintrageFmt(p[2],2)}</td><td>${b?cintrageFmt(b.deg,2):''}</td><td>${b?`<input type="number" step="0.1" min="0" class="cint-rk" list="cint-rlist" data-k="${i-1}" value="${Math.round(b.R*100)/100}" style="width:76px;text-align:right;${cintrage.rayons[i-1]>0?'border-color:var(--accent,#c0392b);':''}">`:''}</td><td style="font-size:11px;${b&&!b.outil?'color:var(--danger);':'color:var(--ink-dim);'}">${b?(b.outil?escapeHtml(b.outil)+(b.snapped?' <span title="Rayon du fichier : '+cintrageFmt(b.Rfile,2)+'">(calé)</span>':''):'hors outillage'):''}</td><td>${b?cintrageFmt(b.T,2):''}</td><td>${s?cintrageFmt(s.len,2):''}</td><td>${b?cintrageFmt(b.arc,2):''}</td></tr>`;
       }).join('')}</tbody>
     </table></div>
     <div style="font-size:12px;color:var(--ink-dim);margin:8px 0 18px;">Coordonnées dans le repère du fichier STEP (mm). « Droite suivante » = longueur droite entre la fin du cintre précédent et le début du suivant. LRA = ${cintrageFmt(m.sumStraight,2)} (droites) + ${cintrageFmt(m.sumArc,2)} (arcs) = <b>${cintrageFmt(m.LRA,2)} mm</b>.</div>
@@ -3202,6 +3283,7 @@ function renderCintrage(){
   };
   [['cp-scale','scale'],['cp-od','OD'],['cp-ep','Ep']].forEach(([id,k])=>{ const el = document.getElementById(id); if(el) el.onchange = ()=>{ const v = parseFloat(el.value); cintrage.pdf.ov[k] = v>0 ? v : null; try{ cintrage.base = [tpBuildRaw(cintrage.pdf.rec, cintrage.pdf.tx, cintrage.pdf.ov)]; cintrageRebuild(); cintrage.error = ''; }catch(err){ cintrage.error = err.message; } renderCintrage(); }; });
   document.querySelectorAll('.cint-rk').forEach(el=>{ el.onchange = ()=>{ const v = parseFloat(String(el.value).replace(',','.')); const k = +el.dataset.k; cintrage.rayons[k] = v>0 ? v : null; renderCintrage(); }; });
+  const csnap = document.getElementById('cint-snap'); if(csnap) csnap.onchange = ()=>{ cintrage.snapOutil = csnap.checked; renderCintrage(); };
   const crst = document.getElementById('cint-rk-reset'); if(crst) crst.onclick = ()=>{ cintrage.rayons = []; cintrage.rayonImpose = null; renderCintrage(); };
   const csel = document.getElementById('cint-sel'); if(csel) csel.onchange = ()=>{ cintrage.sel = +csel.value; cintrage.rayons = []; cintrageRebuild(); renderCintrage(); };
   const cinv = document.getElementById('cint-inv'); if(cinv) cinv.onchange = ()=>{ cintrage.inverse = cinv.checked; cintrage.rayons = (cintrage.rayons||[]).slice().reverse(); cintrageRebuild(); renderCintrage(); };
