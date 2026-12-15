@@ -454,6 +454,8 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
+   v7.2 (15/12) Devis laser : imbrication indicative sur tôle 2000×1000 (surface utile, nb de tôles, chute) ; chute non facturée par défaut (option)
+   v7.1 (15/12) Devis découpe laser : ligne « Chute » (rectangle englobant − surface réelle) facturée au prix matière, % réglable
    v7.0 (15/12) Devis découpe laser : sélection des découpes par épaisseur et retrait des composants (pièces décochées)
    v6.9 (15/12) diamètre extérieur du tube modifiable (onglet Cintrage) ; lecture du diamètre améliorée.
    v6.9 (15/12) STEP tube : lecture directe de l'axe fourni dans le fichier (droites + arcs) — corrige les tubes en surfaces B-spline (ex. tube rigide pneumatique)
@@ -475,7 +477,7 @@ let currentTab = 'inventaire';
    v5.2 (19/11) STEP : nombre de plis calculé (plis distincts, pièces cumulées) et affiché dans les résultats
    v5.1 (19/11) STEP à plusieurs pièces (sélection ou somme), épaisseur lue sur la face opposée, K par défaut 0,35 validé sur un plan CATIA
    v5.0 (19/11) Nouvel onglet Cintrage « Tube cintré (STEP) » (viewer 3D, points d'intersection, LRA, export Excel) ; Découpe laser : lecture STEP de tôle pliée avec calcul du développé (facteur K) */
-const APP_VERSION = '7.0';
+const APP_VERSION = '7.2';
 const APP_VERSION_DATE = '15/12/2026';
 
 /* ---------------------------------------------------------
@@ -4069,9 +4071,43 @@ function laserHistCsv(){
    DEVIS DÉCOUPE LASER — programme, prise en charge, matière, découpe, quantité ; export CSV
    (valeurs par défaut modifiables ; format CSV à adapter pour l'import Clipper)
 --------------------------------------------------------- */
-let laserDevis = { reference:'', client:'', qte:1, prixKgMatiere:null, programmeEur:30, priseEnChargeEur:0, tauxLaser:150, marge:0.25, baseMatiere:'reelle',
+let laserDevis = { reference:'', client:'', qte:1, prixKgMatiere:null, programmeEur:30, priseEnChargeEur:0, tauxLaser:150, marge:0.25, baseMatiere:'reelle', chuteInclus:false, chutePct:100, toleL:2000, toleW:1000, toleGap:5,
   plisOverride:null, plisTauxH:60, plisReglageMin:15, plisMinParPli:0.5, soudMin:0, soudTauxH:50 };
 
+
+// Pièces à imbriquer pour le devis : [{ w, h, net }] (rectangle englobant et surface réelle), quantités comprises
+function laserNestParts(){
+  const out = [], q = Math.max(1, parseInt(laserDevis.qte)||1);
+  const add = (r, n)=>{ if(!r || r.error) return; const bb = (r.netArea && r.netArea.bb) ? r.netArea.bb : r.bbox; const w = bb.maxX-bb.minX, h = bb.maxY-bb.minY, net = r.netArea ? r.netArea.net : w*h; for(let k=0;k<n;k++) out.push({ w, h, net }); };
+  if(laserStepResults.length && laserResult && laserResult.step){
+    const okIdx = laserStepResults.map((r,i)=>r.error?-1:i).filter(i=>i>=0);
+    if(laserStepSel==='all'){
+      let sel = okIdx.filter(i=>!laserStepOff.has(i) && (laserStepEp==='all' || Math.abs(laserStepResults[i].step.thickness-laserStepEp)<0.01)); if(!sel.length) sel = okIdx;
+      sel.forEach(i=>add(laserStepResults[i], Math.max(1, Math.min(20, laserDossier.qty[i]||1))*q));
+    } else add(laserStepResults[laserStepSel], q);
+  } else add(laserResult, q);
+  return out;
+}
+function laserNestCompute(){
+  const parts = laserNestParts(); if(!parts.length) return null;
+  const L = laserDevis.toleL||2000, W = laserDevis.toleW||1000, gap = laserDevis.toleGap||0;
+  let remaining = parts.map(p=>({ w:p.w, h:p.h, net:p.net }));
+  const strategies = [ (a,b)=>(b.w*b.h)-(a.w*a.h), (a,b)=>Math.max(b.w,b.h)-Math.max(a.w,a.h), (a,b)=>Math.min(b.w,b.h)-Math.min(a.w,a.h), (a,b)=>(b.w+b.h)-(a.w+a.h) ];
+  const sheets = [], tooBig = [];
+  remaining = remaining.filter(p=>{ const ok = (p.w<=L && p.h<=W) || (p.h<=L && p.w<=W); if(!ok) tooBig.push(p); return ok; });
+  while(remaining.length && sheets.length<200){
+    let best = null;
+    strategies.forEach(cmp=>{ const res = packMaxRects(L, W, remaining.slice().sort(cmp), gap); const u = res.placed.reduce((a,q)=>a+q.w*q.h,0); const sc = u*1000+res.placed.length; if(!best || sc>best.sc) best = { ...res, sc }; });
+    if(!best.placed.length) break;
+    sheets.push(best.placed); remaining = best.unplaced;
+  }
+  const netUtile = parts.filter(p=>!tooBig.includes(p)).reduce((a,p)=>a+p.net,0), rectUtile = sheets.reduce((a,sh)=>a+sh.reduce((b,q)=>b+q.w*q.h,0),0);
+  const mat = getMatiere(laserParams.matiere), prixKg = laserDevis.prixKgMatiere!=null ? laserDevis.prixKgMatiere : mat.prixKg, kgM2 = laserParams.epaisseur*mat.densite; // kg par m² (ép. mm × densité g/cm³)
+  const surfTole = L*W*sheets.length;
+  return { L, W, gap, nbPieces: parts.length, nbSheets: sheets.length, unplaced: remaining.length+tooBig.length, tooBig: tooBig.length, netUtile, rectUtile, surfTole,
+    tauxRect: surfTole? rectUtile/surfTole : 0, tauxNet: surfTole? netUtile/surfTole : 0, kgTole: surfTole/1e6*kgM2, eurTole: surfTole/1e6*kgM2*prixKg, kgUtile: netUtile/1e6*kgM2, eurUtile: netUtile/1e6*kgM2*prixKg,
+    kgChute: (surfTole-netUtile)/1e6*kgM2, eurChute: (surfTole-netUtile)/1e6*kgM2*prixKg, prixKg };
+}
 function laserDevisCompute(calc){
   const d = laserDevis;
   const qte = Math.max(1, parseInt(d.qte)||1);
@@ -4081,6 +4117,7 @@ function laserDevisCompute(calc){
   const surfReelle = laserResult.netArea ? laserResult.netArea.net : null;
   const surfRect = largeur*hauteur;
   const useReelle = d.baseMatiere!=='rect' && surfReelle!=null;
+  const avecChute = !!d.chuteInclus && d.baseMatiere!=='rect' && surfReelle!=null;
   const surface = useReelle ? surfReelle : surfRect; // mm²
   const poidsUnit = surface*laserParams.epaisseur/1e6*mat.densite; // kg
   const prixKg = d.prixKgMatiere!=null ? d.prixKgMatiere : mat.prixKg;
@@ -4094,6 +4131,10 @@ function laserDevisCompute(calc){
     { code:'MAT', libelle:`Matière ${laserParams.matiere} ép. ${laserParams.epaisseur} mm — ${poidsUnit.toFixed(2).replace('.',',')} kg × ${prixKg.toFixed(2).replace('.',',')} €/kg (${useReelle?'surface réelle':'rectangle englobant'} ${(surface/100).toFixed(1).replace('.',',')} cm²)`, qte, pu:matiereUnit },
     { code:'LASER', libelle:'Découpe laser', qte, pu:laserUnit },
   ];
+  // Chute : tôle consommée autour de la pièce (rectangle englobant − surface réelle), facturée à X % du prix matière
+  const chuteMm2 = Math.max(0, surfRect-(surfReelle||0)), chutePct = (d.chutePct!=null ? d.chutePct : 100);
+  const chuteKg = chuteMm2*laserParams.epaisseur/1e6*mat.densite, chuteUnit = chuteKg*prixKg*chutePct/100;
+  if(avecChute && chuteUnit>0) lignes.splice(3,0,{ code:'CHUTE', libelle:`Chute ${laserParams.matiere} — ${chuteKg.toFixed(2).replace('.',',')} kg × ${prixKg.toFixed(2).replace('.',',')} €/kg × ${chutePct} % (${(chuteMm2/100).toFixed(1).replace('.',',')} cm²)`, qte, pu:chuteUnit });
   // Opérations de pliage et de soudure
   const nbPlisAuto = laserResult.step && laserResult.step.plis ? laserResult.step.plis.length : 0;
   const nbPlis = d.plisOverride!=null ? d.plisOverride : nbPlisAuto;
@@ -4107,7 +4148,7 @@ function laserDevisCompute(calc){
   const sousTotal = lignes.reduce((sum,l)=>sum+l.total,0);
   const margeEur = sousTotal*(d.marge||0);
   const totalHt = sousTotal + margeEur;
-  return { nbPlis, nbPlisAuto, qte, largeur, hauteur, chute: surfRect-(surfReelle||0), surfReelle, surfRect, useReelle, poidsUnit, prixKg, tempsUnitMin, corrige: !!L, lignes, sousTotal, margeEur, totalHt, prixPiece: totalHt/qte };
+  return { chuteMm2, chuteKg, chuteUnit, avecChute, nbPlis, nbPlisAuto, qte, largeur, hauteur, chute: surfRect-(surfReelle||0), surfReelle, surfRect, useReelle, poidsUnit, prixKg, tempsUnitMin, corrige: !!L, lignes, sousTotal, margeEur, totalHt, prixPiece: totalHt/qte };
 }
 
 function laserDevisCsv(dv){
@@ -4754,6 +4795,8 @@ function renderDecoupeLaser(){
         </div>
         <div class="grid3">
           <div class="field"><label>Base de calcul matière</label><select id="ld-base"><option value="reelle"${dv.useReelle?' selected':''}>Surface réelle (${dv.surfReelle!=null?(dv.surfReelle/100).toFixed(1).replace('.',',')+' cm²':'indisponible'})</option><option value="rect"${!dv.useReelle?' selected':''}>Rectangle englobant (${(dv.surfRect/100).toFixed(1).replace('.',',')} cm²)</option></select></div>
+          <div class="field"><label>Chute dans le prix final</label><select id="ld-chuteinclus"><option value="0"${!laserDevis.chuteInclus?' selected':''}>Non — à titre indicatif</option><option value="1"${laserDevis.chuteInclus?' selected':''}>Oui — ligne « Chute » ajoutée</option></select></div>
+          <div class="field"><label>Chute facturée (% du prix matière)</label><input type="number" min="0" max="100" step="5" id="ld-chutepct" value="${laserDevis.chutePct!=null?laserDevis.chutePct:100}"></div>
           <div class="field"><label>Taux machine laser (€/h)</label><input type="number" step="1" min="0" id="ld-taux" value="${laserDevis.tauxLaser}"></div>
           <div class="field"><label>Marge (%)</label><input type="number" step="1" min="0" id="ld-marge" value="${Math.round((laserDevis.marge||0)*100)}"></div>
         </div>
@@ -4779,6 +4822,19 @@ function renderDecoupeLaser(){
           </table>
         </div>
         <div style="font-size:12px;color:var(--ink-dim);margin:8px 0 12px;">Soit <b style="color:var(--ink);">${eur(dv.prixPiece)}</b> la pièce (frais fixes répartis sur ${dv.qte}). Matière calculée sur ${dv.useReelle?'la surface réelle':'le rectangle englobant'} (rectangle ${dv.largeur.toFixed(1)}×${dv.hauteur.toFixed(1)} mm ; ${dv.poidsUnit.toFixed(3)} kg/pièce) ; temps de découpe ${dv.tempsUnitMin.toFixed(2)} min/pièce${dv.corrige?' (corrigé d\'après ton historique)':' (estimation)'}. Les montants par défaut sont modifiables.</div>
+${(()=>{ const N = laserNestCompute(); if(!N) return ''; const n1 = v=>(Math.round(v*10)/10).toString().replace('.',','), pc = v=>n1(v*100)+' %', cm = v=>n1(v/100)+' cm²';
+          return `<h3 style="font-family:var(--display);font-size:14px;letter-spacing:.3px;margin:18px 0 8px;color:var(--ink-dim);">Imbrication sur tôle — à titre indicatif</h3>
+          <div class="grid3">
+            <div class="field"><label>Tôle — longueur (mm)</label><input type="number" min="10" step="10" id="ld-tolel" value="${laserDevis.toleL}"></div>
+            <div class="field"><label>Tôle — largeur (mm)</label><input type="number" min="10" step="10" id="ld-tolew" value="${laserDevis.toleW}"></div>
+            <div class="field"><label>Espacement entre pièces (mm)</label><input type="number" min="0" step="1" id="ld-tolegap" value="${laserDevis.toleGap}"></div>
+          </div>
+          <div style="font-size:13px;line-height:1.7;border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px;background:var(--bg);">
+            <b>${N.nbPieces} pièce${N.nbPieces>1?'s':''}</b> rangées sur <b>${N.nbSheets} tôle${N.nbSheets>1?'s':''}</b> de ${N.L} × ${N.W} mm (${N.unplaced?'<span style="color:var(--danger);">'+N.unplaced+' pièce(s) ne rentre(nt) pas</span>':'toutes placées'}).<br>
+            Surface utile (pièces découpées, trous déduits) : <b>${cm(N.netUtile)}</b> — soit <b>${pc(N.tauxNet)}</b> de la tôle (${pc(N.tauxRect)} avec les rectangles englobants).<br>
+            Matière : tôles entières <b>${N.kgTole.toFixed(1).replace('.',',')} kg · ${eur(N.eurTole)}</b> · pièces seules ${N.kgUtile.toFixed(1).replace('.',',')} kg · ${eur(N.eurUtile)}<br>
+            <span style="color:var(--ink-dim);">Chute estimée (tôle − pièces) : <b style="color:var(--ink);">${N.kgChute.toFixed(1).replace('.',',')} kg · ${eur(N.eurChute)}</b> à ${N.prixKg.toFixed(2).replace('.',',')} €/kg. Indicatif : non ajouté au prix du devis (choisis « Chute dans le prix final » pour l'ajouter).</span>
+          </div>`; })()}
         ${laserResult.netArea && !(laserResult.step && laserResult.step.pieces>1) ? `<h3 style="font-family:var(--display);font-size:14px;letter-spacing:.3px;margin:18px 0 8px;color:var(--ink-dim);">Pièce et chute dans le rectangle</h3>
         <div style="border:1px solid var(--line);border-radius:var(--radius);padding:10px;background:var(--bg);">${buildChuteSvg(laserResult.netArea)}</div>
         <div style="font-size:12px;color:var(--ink-dim);margin:8px 0 14px;"><span style="display:inline-block;width:10px;height:10px;background:#7fb7d9;border:1px solid #1f5f8b;vertical-align:middle;"></span> Pièce ${(dv.surfReelle/100).toFixed(1).replace('.',',')} cm² (${(100*dv.surfReelle/dv.surfRect).toFixed(1).replace('.',',')} %) · <span style="display:inline-block;width:10px;height:10px;background:repeating-linear-gradient(45deg,#c0392b55,#c0392b55 2px,transparent 2px,transparent 4px);border:1px dashed #c0392b;vertical-align:middle;"></span> Chute ${(dv.chute/100).toFixed(1).replace('.',',')} cm² (${(100*dv.chute/dv.surfRect).toFixed(1).replace('.',',')} %) · Rectangle exact ${dv.largeur.toFixed(1).replace('.',',')} × ${dv.hauteur.toFixed(1).replace('.',',')} mm</div>` : ''}
@@ -4837,6 +4893,11 @@ function renderDecoupeLaser(){
     bind('ld-pec', v=> laserDevis.priseEnChargeEur = parseFloat(v)||0);
     bind('ld-prixkg', v=> laserDevis.prixKgMatiere = (v.trim()!=='' && parseFloat(v)>=0) ? parseFloat(v) : null);
     bind('ld-base', v=> laserDevis.baseMatiere = v);
+    bind('ld-chuteinclus', v=> laserDevis.chuteInclus = v==='1');
+    bind('ld-tolel', v=> laserDevis.toleL = Math.max(10, parseInt(v)||2000));
+    bind('ld-tolew', v=> laserDevis.toleW = Math.max(10, parseInt(v)||1000));
+    bind('ld-tolegap', v=> laserDevis.toleGap = Math.max(0, parseFloat(v)||0));
+    bind('ld-chutepct', v=> laserDevis.chutePct = Math.max(0, parseFloat(v)||0));
     bind('ld-taux', v=> laserDevis.tauxLaser = parseFloat(v)||0);
     bind('ld-nbplis', v=> laserDevis.plisOverride = (v.trim()!=='' && parseInt(v)>=0) ? parseInt(v) : null);
     bind('ld-minpli', v=> laserDevis.plisMinParPli = parseFloat(v)||0);
