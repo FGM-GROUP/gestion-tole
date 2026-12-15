@@ -454,6 +454,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
+   v7.3 (15/12) Imbrication de forme (contours réels DXF/STEP, rotations 0/90/180/270°) dans Imbrication et Devis laser, comparée au rangement par rectangles
    v7.2 (15/12) Devis laser : imbrication indicative sur tôle 2000×1000 (surface utile, nb de tôles, chute) ; chute non facturée par défaut (option)
    v7.1 (15/12) Devis découpe laser : ligne « Chute » (rectangle englobant − surface réelle) facturée au prix matière, % réglable
    v7.0 (15/12) Devis découpe laser : sélection des découpes par épaisseur et retrait des composants (pièces décochées)
@@ -477,7 +478,7 @@ let currentTab = 'inventaire';
    v5.2 (19/11) STEP : nombre de plis calculé (plis distincts, pièces cumulées) et affiché dans les résultats
    v5.1 (19/11) STEP à plusieurs pièces (sélection ou somme), épaisseur lue sur la face opposée, K par défaut 0,35 validé sur un plan CATIA
    v5.0 (19/11) Nouvel onglet Cintrage « Tube cintré (STEP) » (viewer 3D, points d'intersection, LRA, export Excel) ; Découpe laser : lecture STEP de tôle pliée avec calcul du développé (facteur K) */
-const APP_VERSION = '7.2';
+const APP_VERSION = '7.3';
 const APP_VERSION_DATE = '15/12/2026';
 
 /* ---------------------------------------------------------
@@ -1561,6 +1562,7 @@ function renderParametres(){
 --------------------------------------------------------- */
 let nestSheet = { longueur: 2000, largeur: 1000 };
 let nestGap = 5;
+let nestShape = true;
 let nestParts = []; // { id, nom, longueur, largeur, qte, source }
 
 function parseDxfBoundingBox(text){
@@ -1569,7 +1571,7 @@ function parseDxfBoundingBox(text){
   // Contour réel de la pièce (gravures et grands arcs exclus) quand il est exploitable
   try{
     const na = laserNetArea(dxf.entities||[]);
-    if(na && na.bb) return { longueur: Math.round(na.bb.maxX-na.bb.minX), largeur: Math.round(na.bb.maxY-na.bb.minY) };
+    if(na && na.bb) return { longueur: Math.round(na.bb.maxX-na.bb.minX), largeur: Math.round(na.bb.maxY-na.bb.minY), faces: nestFacesOf(na), net: na.net||null };
   }catch(err){ console.warn('Contour DXF non exploitable, repli sur la boîte englobante', err); }
   let minX=Infinity, minY=Infinity, maxX=-Infinity, maxY=-Infinity;
   function pt(x,y){ if(x<minX)minX=x; if(x>maxX)maxX=x; if(y<minY)minY=y; if(y>maxY)maxY=y; }
@@ -1696,48 +1698,121 @@ function calcMaxPourPiece(p){
   return result.placed.length;
 }
 
-function nestCompute(){
-  const sheetL = nestSheet.longueur, sheetW = nestSheet.largeur, gap = nestGap;
-  let remaining = [];
-  nestParts.forEach(p=>{
-    for(let i=0;i<p.qte;i++) remaining.push({ nom:p.nom, w:p.longueur, h:p.largeur });
+
+/* ---------------------------------------------------------
+   IMBRICATION DE FORME — range les contours réels des pièces (DXF / STEP dépliés), rotations 0/90/180/270°.
+   Principe : chaque pièce et la tôle sont tramées en cellules (pas ≈ 3 à 5 mm, tramage « par excès » donc sûr) ;
+   chaque pièce est placée le plus à gauche puis le plus bas possible, sans chevaucher les cellules déjà prises
+   (élargies de l'espacement demandé). Le résultat est comparé au rangement par rectangles : on garde le meilleur.
+--------------------------------------------------------- */
+function nestFacesOf(na){ if(!na) return null; if(na.faces && na.faces.length) return na.faces; if(na.outerPts && na.outerPts.length>2) return [{ outer:na.outerPts, holes:na.holePts||[] }]; return null; }
+function nestRotPoly(poly, k){
+  const t = poly.map(q=> k===0?[q.x,q.y] : k===1?[-q.y,q.x] : k===2?[-q.x,-q.y] : [q.y,-q.x]);
+  return t;
+}
+function nestVariant(polys, k, c, gap){
+  let tp = polys.map(pl=>nestRotPoly(pl,k)); let mnx=1e18, mny=1e18, mxx=-1e18, mxy=-1e18;
+  tp.forEach(pl=>pl.forEach(q=>{ mnx=Math.min(mnx,q[0]); mny=Math.min(mny,q[1]); mxx=Math.max(mxx,q[0]); mxy=Math.max(mxy,q[1]); }));
+  tp = tp.map(pl=>pl.map(q=>[q[0]-mnx,q[1]-mny]));
+  const wmm = mxx-mnx, hmm = mxy-mny, cw = Math.max(1,Math.ceil(wmm/c)), ch = Math.max(1,Math.ceil(hmm/c));
+  const m = new Uint8Array(cw*ch), SUB = 4;
+  const mark = (x,y)=>{ const i = Math.min(cw-1,Math.max(0,Math.floor(x/c))), j = Math.min(ch-1,Math.max(0,Math.floor(y/c))); m[j*cw+i] = 1; };
+  tp.forEach(pl=>{
+    const n = pl.length; if(n<3) return;
+    for(let a=0;a<n;a++){ const p0 = pl[a], p1 = pl[(a+1)%n]; const d = Math.hypot(p1[0]-p0[0],p1[1]-p0[1]), st = Math.max(1,Math.ceil(d/(c/SUB))); for(let u=0;u<=st;u++) mark(p0[0]+(p1[0]-p0[0])*u/st, p0[1]+(p1[1]-p0[1])*u/st); }
+    for(let j=0;j<ch*SUB;j++){ const y = (j+0.5)*c/SUB, xs = [];
+      for(let a=0;a<n;a++){ const p0 = pl[a], p1 = pl[(a+1)%n]; if((p0[1]<=y && p1[1]>y) || (p1[1]<=y && p0[1]>y)) xs.push(p0[0]+(y-p0[1])*(p1[0]-p0[0])/(p1[1]-p0[1])); }
+      xs.sort((u,v)=>u-v); const cj = Math.min(ch-1,Math.floor(y/c));
+      for(let q=0;q+1<xs.length;q+=2){ const i0 = Math.max(0,Math.floor(xs[q]/c)), i1 = Math.min(cw-1,Math.floor(xs[q+1]/c)); for(let i=i0;i<=i1;i++) m[cj*cw+i] = 1; } }
   });
-  const totalDemande = remaining.length;
-
-  // Plusieurs stratégies de tri par tôle ; on garde la meilleure imbrication obtenue.
-  const strategies = [
-    (a,b)=> (b.w*b.h) - (a.w*a.h),                 // surface décroissante
-    (a,b)=> Math.max(b.w,b.h) - Math.max(a.w,a.h), // plus grand côté décroissant
-    (a,b)=> Math.min(b.w,b.h) - Math.min(a.w,a.h), // plus petit côté décroissant
-    (a,b)=> (b.w+b.h) - (a.w+a.h),                 // périmètre décroissant
-  ];
-  const packBest = (units)=>{
-    let best = null;
-    strategies.forEach(cmp=>{
-      const result = packMaxRects(sheetL, sheetW, units.slice().sort(cmp), gap);
-      const surfaceUtile = result.placed.reduce((sum,q)=>sum+q.w*q.h,0);
-      const score = surfaceUtile*1000 + result.placed.length; // priorité : surface utilisée (moins de tôles), puis nb de pièces
-      if(!best || score > best.score){ best = { ...result, score }; }
-    });
-    return best;
-  };
-
-  // Tant qu'il reste des pièces, on ouvre une nouvelle tôle (même format).
-  const sheets = [];
-  const surfaceFeuille = sheetL * sheetW;
-  while(remaining.length && sheets.length < 50){
-    const best = packBest(remaining);
-    if(!best.placed.length) break; // le reste ne rentre sur aucune tôle de ce format
-    const surfaceUtile = best.placed.reduce((sum,q)=>sum+q.w*q.h,0);
-    sheets.push({ placed: best.placed, taux: surfaceFeuille>0 ? Math.round(surfaceUtile/surfaceFeuille*1000)/10 : 0, surfaceUtile });
-    remaining = best.unplaced;
+  // version élargie de l'espacement (pour marquer les cellules prises une fois la pièce posée)
+  const r = gap>0 ? Math.ceil(gap/c) : 0, dw = cw+2*r, dh = ch+2*r, dm = new Uint8Array(dw*dh);
+  for(let j=0;j<ch;j++) for(let i=0;i<cw;i++) if(m[j*cw+i]){ for(let jj=j;jj<=j+2*r;jj++) for(let ii=i;ii<=i+2*r;ii++) dm[jj*dw+ii] = 1; }
+  const pack = (mask, w, h)=>{ const nw = Math.ceil(w/32)+1, shifts = []; for(let sh=0;sh<32;sh++){ const arr = new Uint32Array(h*nw); for(let j=0;j<h;j++) for(let i=0;i<w;i++) if(mask[j*w+i]){ const b = i+sh; arr[j*nw+(b>>5)] |= (1<<(b&31)); } shifts.push(arr); } return { nw, h, w, shifts }; };
+  return { k, wmm, hmm, cw, ch, r, tp, mask:m, probe: pack(m,cw,ch) };
+}
+function nestShapePack(L, W, gap, units, budgetMs){
+  const t0 = Date.now();
+  const c = Math.max(2, Math.sqrt(L*W/150000)), Wc = Math.floor(L/c), Hc = Math.floor(W/c), WW = Math.ceil(Wc/32)+3;
+  const cache = new Map(), variants = u=>{ let v = cache.get(u.sk); if(!v){ const rots = u.faces ? [0,1,2,3] : [0,1]; const polys = u.polys; v = rots.map(k=>nestVariant(polys,k,c,gap)); cache.set(u.sk,v); } return v; };
+  const order = units.map((u,i)=>i).sort((a,b)=>units[b].net-units[a].net);
+  let remaining = order.slice(); const sheets = [];
+  while(remaining.length && sheets.length<100){
+    const occ = new Uint32Array(Hc*WW); const placed = [], left = [];
+    for(const idx of remaining){
+      const u = units[idx]; if(Date.now()-t0 > budgetMs) return null;
+      let best = null;
+      for(const v of variants(u)){
+        const pr = v.probe; if(pr.w>Wc || pr.h>Hc) continue;
+        let found = null;
+        const limitX = best ? Math.min(Wc-pr.w, best.x+best.v.probe.w-pr.w) : Wc-pr.w; // inutile d'aller au-delà du meilleur déjà trouvé
+        for(let x=0;x<=limitX && !found;x++){ const xw = x>>5, mk = pr.shifts[x&31], nw = pr.nw;
+          for(let y=0;y<=Hc-pr.h;y++){ let ok = true;
+            for(let r=0;r<pr.h && ok;r++){ const o = (y+r)*WW+xw, mo = r*nw; for(let q=0;q<nw;q++){ if(mk[mo+q] & occ[o+q]){ ok = false; break; } } }
+            if(ok){ found = { x, y }; break; } } }
+        if(found){ const ext = found.x+pr.w; if(!best || ext<best.ext || (ext===best.ext && found.y<best.y)) best = { x:found.x, y:found.y, v, ext }; }
+      }
+      if(!best){ left.push(idx); continue; }
+      const r = best.v.r, x0 = best.x-r, y0 = best.y-r;
+      // pose : on rejoue le masque brut élargi pour mettre à jour occ
+      const dm = best.v.dm || (best.v.dm = (()=>{ const w = best.v.cw+2*r, h = best.v.ch+2*r, a = new Uint8Array(w*h); for(let j=0;j<best.v.ch;j++) for(let i=0;i<best.v.cw;i++) if(best.v.mask[j*best.v.cw+i]) for(let jj=j;jj<=j+2*r;jj++) for(let ii=i;ii<=i+2*r;ii++) a[jj*w+ii]=1; return { a, w, h }; })());
+      for(let j=0;j<dm.h;j++){ const yy = y0+j; if(yy<0||yy>=Hc) continue; for(let i=0;i<dm.w;i++){ if(!dm.a[j*dm.w+i]) continue; const xx = x0+i; if(xx<0||xx>=Wc) continue; occ[yy*WW+(xx>>5)] |= (1<<(xx&31)); } }
+      const X = best.x*c, Y = best.y*c, V = best.v;
+      placed.push({ nom:u.nom, x:X, y:Y, w:V.wmm, h:V.hmm, rotated:(V.k%2===1), rot:V.k*90, net:u.net, poly: V.tp.map(pl=>pl.map(q=>[q[0]+X,q[1]+Y])) });
+    }
+    if(!placed.length) break;
+    sheets.push({ placed }); remaining = left;
   }
-  const surfaceTotale = sheets.reduce((sum,sh)=>sum+sh.surfaceUtile,0);
-  const placedCount = sheets.reduce((sum,sh)=>sum+sh.placed.length,0);
-  const tauxGlobal = sheets.length && surfaceFeuille>0 ? Math.round(surfaceTotale/(surfaceFeuille*sheets.length)*1000)/10 : 0;
-  return { sheets, unplaced: remaining, totalDemande, placedCount, tauxGlobal };
+  return { sheets, unplaced: remaining.map(i=>units[i]) };
+}
+// Optimisation : rangement par rectangles ET par contours ; on garde le plus économe (moins de tôles, puis moins de longueur de tôle utilisée)
+function nestOptimize(L, W, gap, rawUnits, opts){
+  opts = opts||{};
+  const units = rawUnits.map(u=>{ const polys = u.faces && u.faces.length ? u.faces.map(f=>f.outer) : [[{x:0,y:0},{x:u.w,y:0},{x:u.w,y:u.h},{x:0,y:u.h}]]; return { nom:u.nom, w:u.w, h:u.h, net:u.net||u.w*u.h, faces:(u.faces&&u.faces.length)?u.faces:null, polys, sk:u.sk||(u.nom+'|'+u.w.toFixed(2)+'x'+u.h.toFixed(2)) }; });
+  const fitsAny = u=> (u.w<=L && u.h<=W) || (u.h<=L && u.w<=W);
+  const tooBig = units.filter(u=>!fitsAny(u)), okU = units.filter(fitsAny);
+  // 1. rectangles
+  const strategies = [ (a,b)=>(b.w*b.h)-(a.w*a.h), (a,b)=>Math.max(b.w,b.h)-Math.max(a.w,a.h), (a,b)=>Math.min(b.w,b.h)-Math.min(a.w,a.h), (a,b)=>(b.w+b.h)-(a.w+a.h) ];
+  let rem = okU.slice(); const rectSheets = [];
+  while(rem.length && rectSheets.length<200){ let best = null;
+    strategies.forEach(cmp=>{ const res = packMaxRects(L, W, rem.slice().sort(cmp), gap); const uu = res.placed.reduce((a,q)=>a+q.w*q.h,0); const sc = uu*1000+res.placed.length; if(!best || sc>best.sc) best = { ...res, sc }; });
+    if(!best.placed.length) break;
+    // retrouver la pièce (net) de chaque rectangle posé
+    const pool = rem.slice(); const placed = best.placed.map(q=>{ let k = pool.findIndex(u=>u.nom===q.nom && ((Math.abs(u.w-q.w)<0.01&&Math.abs(u.h-q.h)<0.01)||(Math.abs(u.w-q.h)<0.01&&Math.abs(u.h-q.w)<0.01))); const u = k>=0 ? pool.splice(k,1)[0] : null; return { ...q, net: u?u.net:q.w*q.h, poly: [[[q.x,q.y],[q.x+q.w,q.y],[q.x+q.w,q.y+q.h],[q.x,q.y+q.h]]], rot: q.rotated?90:0 }; });
+    rectSheets.push({ placed }); rem = best.unplaced;
+  }
+  const rectRes = { sheets: rectSheets, unplaced: rem.concat(tooBig), method:'rectangles' };
+  const measure = r=> r.sheets.length ? (r.sheets.length-1)*L + Math.max(...r.sheets[r.sheets.length-1].placed.map(q=>q.x+q.w)) : 0;
+  let best = rectRes;
+  if(opts.shape!==false && okU.length && okU.length<=600 && okU.some(u=>u.faces)){
+    try{ const sh = nestShapePack(L, W, gap, okU, opts.budgetMs||7000);
+      if(sh){ sh.unplaced = sh.unplaced.concat(tooBig); sh.method = 'contours réels';
+        const better = sh.unplaced.length<best.unplaced.length || (sh.unplaced.length===best.unplaced.length && (sh.sheets.length<best.sheets.length || (sh.sheets.length===best.sheets.length && measure(sh) < measure(best)-1)));
+        if(better) best = sh; best.rectMeasure = measure(rectRes); best.rectSheets = rectRes.sheets.length; }
+    }catch(err){ console.warn('Imbrication de forme abandonnée', err); }
+  }
+  best.usedLength = measure(best); best.L = L; best.W = W;
+  return best;
+}
+// Aperçu SVG d'un résultat d'imbrication
+function nestSheetSvg(sh, L, W, maxPx){
+  const sc = Math.min(maxPx/L, (maxPx*0.55)/W);
+  const parts = sh.placed.map(p=>`<path d="${p.poly.map(pl=>'M'+pl.map(q=>(q[0]*sc).toFixed(1)+','+(q[1]*sc).toFixed(1)).join('L')+'Z').join('')}" fill="rgba(91,147,179,0.38)" stroke="#1f5f8b" stroke-width="1"/>`).join('');
+  return `<svg width="${(L*sc).toFixed(0)}" height="${(W*sc).toFixed(0)}" style="background:#fff;border:1px solid var(--line);max-width:100%;"><rect width="${L*sc}" height="${W*sc}" fill="#fff" stroke="var(--ink-dim)"/>${parts}</svg>`;
 }
 
+function nestCompute(){
+  const sheetL = nestSheet.longueur, sheetW = nestSheet.largeur, gap = nestGap;
+  const units = [];
+  nestParts.forEach(p=>{ for(let i=0;i<p.qte;i++) units.push({ nom:p.nom, w:p.longueur, h:p.largeur, net:(p.net||p.longueur*p.largeur), faces:(nestShape&&p.faces)?p.faces:null, sk:p.id }); });
+  const totalDemande = units.length;
+  const R = nestOptimize(sheetL, sheetW, gap, units, { shape: nestShape });
+  const surfaceFeuille = sheetL*sheetW;
+  const sheets = R.sheets.map(sh=>{ const u = sh.placed.reduce((a,q)=>a+(q.net||q.w*q.h),0); return { placed: sh.placed, surfaceUtile:u, taux: surfaceFeuille>0 ? Math.round(u/surfaceFeuille*1000)/10 : 0 }; });
+  const surfaceTotale = sheets.reduce((a,sh)=>a+sh.surfaceUtile,0), placedCount = sheets.reduce((a,sh)=>a+sh.placed.length,0);
+  const tauxGlobal = sheets.length && surfaceFeuille>0 ? Math.round(surfaceTotale/(surfaceFeuille*sheets.length)*1000)/10 : 0;
+  return { sheets, unplaced: R.unplaced, totalDemande, placedCount, tauxGlobal, method:R.method, usedLength:R.usedLength, rectMeasure:R.rectMeasure, rectSheets:R.rectSheets };
+}
 
 function renderImbrication(){
   const view = document.getElementById('view');
@@ -1756,6 +1831,7 @@ function renderImbrication(){
         <div class="field"><label>Largeur de la tôle (mm)</label><input type="number" id="nest-sheet-w" value="${nestSheet.largeur}"></div>
       </div>
       <div class="field"><label>Espacement entre pièces (mm)</label><input type="number" id="nest-gap" value="${nestGap}" min="0"></div>
+      ${nestParts.some(p=>p.faces) ? `<label style="font-size:12px;color:var(--ink-dim);display:flex;gap:6px;align-items:center;margin:8px 0 0;"><input type="checkbox" id="nest-shape" ${nestShape?'checked':''}> Imbrication de forme : utiliser les contours réels des DXF (rotations 0/90/180/270°) — compare avec le rangement par rectangles et garde le meilleur</label>` : ''}
 
       <div class="field">
         <label>Ajouter une pièce depuis un fichier DXF ou STEP</label>
@@ -1801,6 +1877,7 @@ function renderImbrication(){
 
   document.getElementById('nest-sheet-l').onchange = (e)=>{ nestSheet.longueur = parseInt(e.target.value)||2000; renderImbrication(); };
   document.getElementById('nest-sheet-w').onchange = (e)=>{ nestSheet.largeur = parseInt(e.target.value)||1000; renderImbrication(); };
+  const nShape = document.getElementById('nest-shape'); if(nShape) nShape.onchange = ()=>{ nestShape = nShape.checked; };
   document.getElementById('nest-gap').onchange = (e)=>{ nestGap = parseInt(e.target.value)||0; renderImbrication(); };
 
   document.getElementById('nest-file').onchange = async (e)=>{
@@ -1812,7 +1889,7 @@ function renderImbrication(){
       try{
         const text = await file.text();
         const dims = (ext === 'dxf') ? parseDxfBoundingBox(text) : parseStepBoundingBoxApprox(text);
-        nestParts.push({ id: uid(), nom: file.name.replace(/\.(dxf|step|stp)$/i,''), longueur: dims.longueur, largeur: dims.largeur, qte: 1, source: ext });
+        nestParts.push({ id: uid(), nom: file.name.replace(/\.(dxf|step|stp)$/i,''), longueur: dims.longueur, largeur: dims.largeur, qte: 1, source: ext, faces: dims.faces||null, net: dims.net||null, dimsFaces: dims.faces ? [dims.longueur, dims.largeur] : null });
         added++;
         if(files.length===1) toast(`Pièce ajoutée : ${dims.longueur} × ${dims.largeur} mm`);
       }catch(err){
@@ -1849,6 +1926,7 @@ function renderImbrication(){
       if(!p) return;
       const f = inp.dataset.nestField;
       p[f] = (f==='nom') ? inp.value : (parseInt(inp.value)||0);
+      if(p.faces && p.dimsFaces && (f==='longueur'||f==='largeur') && (p.longueur!==p.dimsFaces[0] || p.largeur!==p.dimsFaces[1])){ p.faces = null; p.net = null; toast('Dimensions modifiées : cette pièce est rangée comme un rectangle.'); }
       renderImbrication();
     };
   });
@@ -1866,7 +1944,7 @@ function renderNestResult(result){
   const n = result.sheets.length;
   const sheetsHtml = result.sheets.map((sh,idx)=>{
     const svgParts = sh.placed.map(p=>`
-      <rect x="${p.x*scale}" y="${p.y*scale}" width="${p.w*scale}" height="${p.h*scale}" fill="rgba(91,147,179,0.35)" stroke="var(--blue)" stroke-width="1"/>
+      <path d="${p.poly.map(pl=>'M'+pl.map(q=>(q[0]*scale).toFixed(1)+','+(q[1]*scale).toFixed(1)).join('L')+'Z').join('')}" fill="rgba(91,147,179,0.35)" stroke="var(--blue)" stroke-width="1"/>
       <text x="${(p.x+p.w/2)*scale}" y="${(p.y+p.h/2)*scale}" text-anchor="middle" dominant-baseline="middle" font-size="10" fill="var(--ink)">${escapeHtml(p.nom)}${p.rotated?' ↻':''}</text>
     `).join('');
     return `
@@ -1888,6 +1966,7 @@ function renderNestResult(result){
         <div class="result-card"><div style="font-family:var(--display);font-size:26px;color:var(--ink);">${n}</div><div style="font-size:12px;color:var(--ink-dim);margin-top:4px;">tôle${n>1?'s':''} nécessaire${n>1?'s':''} (${sheetL}×${sheetW})</div></div>
         <div class="result-card"><div style="font-family:var(--display);font-size:26px;color:var(--ink);">${result.tauxGlobal}%</div><div style="font-size:12px;color:var(--ink-dim);margin-top:4px;">taux d'utilisation${n>1?' moyen':''}</div></div>
       </div>
+      ${result.method ? `<div style="font-size:12px;color:var(--ink-dim);margin-bottom:10px;">Méthode retenue : <b style="color:var(--ink);">${result.method}</b> · longueur de tôle utilisée : <b style="color:var(--ink);">${Math.round(result.usedLength)} mm</b>${result.rectMeasure!=null?` (rangement par rectangles : ${Math.round(result.rectMeasure)} mm${result.rectSheets!==n?', '+result.rectSheets+' tôle(s)':''})`:''}</div>` : ''}
       ${n>1 ? `<div style="font-size:13px;margin-bottom:12px;color:var(--ink);">Les pièces ne tiennent pas sur une seule tôle : ${n} tôles de ${sheetL} × ${sheetW} mm sont nécessaires.</div>` : ''}
       ${result.unplaced.length ? `<div style="color:var(--danger);margin-bottom:10px;font-size:13px;">${result.unplaced.length} pièce(s) sont plus grandes qu'une tôle de ${sheetL} × ${sheetW} mm (${[...new Set(result.unplaced.map(u=>u.nom))].map(escapeHtml).join(', ')}) — choisis une tôle plus grande.</div>` : ''}
       ${sheetsHtml}
@@ -4078,33 +4157,27 @@ let laserDevis = { reference:'', client:'', qte:1, prixKgMatiere:null, programme
 // Pièces à imbriquer pour le devis : [{ w, h, net }] (rectangle englobant et surface réelle), quantités comprises
 function laserNestParts(){
   const out = [], q = Math.max(1, parseInt(laserDevis.qte)||1);
-  const add = (r, n)=>{ if(!r || r.error) return; const bb = (r.netArea && r.netArea.bb) ? r.netArea.bb : r.bbox; const w = bb.maxX-bb.minX, h = bb.maxY-bb.minY, net = r.netArea ? r.netArea.net : w*h; for(let k=0;k<n;k++) out.push({ w, h, net }); };
+  const add = (r, n, nom)=>{ if(!r || r.error) return; const bb = (r.netArea && r.netArea.bb) ? r.netArea.bb : r.bbox; const w = bb.maxX-bb.minX, h = bb.maxY-bb.minY, net = r.netArea ? r.netArea.net : w*h; const faces = r.netArea ? nestFacesOf(r.netArea) : null; for(let k=0;k<n;k++) out.push({ w, h, net, faces, nom: nom||'Pièce', sk: nom||'p' }); };
   if(laserStepResults.length && laserResult && laserResult.step){
     const okIdx = laserStepResults.map((r,i)=>r.error?-1:i).filter(i=>i>=0);
     if(laserStepSel==='all'){
       let sel = okIdx.filter(i=>!laserStepOff.has(i) && (laserStepEp==='all' || Math.abs(laserStepResults[i].step.thickness-laserStepEp)<0.01)); if(!sel.length) sel = okIdx;
-      sel.forEach(i=>add(laserStepResults[i], Math.max(1, Math.min(20, laserDossier.qty[i]||1))*q));
-    } else add(laserStepResults[laserStepSel], q);
-  } else add(laserResult, q);
+      sel.forEach(i=>add(laserStepResults[i], Math.max(1, Math.min(20, laserDossier.qty[i]||1))*q, (laserDossier.names[i]||('Pièce '+(i+1)))+'#'+i));
+    } else add(laserStepResults[laserStepSel], q, (laserDossier.names[laserStepSel]||('Pièce '+(laserStepSel+1)))+'#'+laserStepSel);
+  } else add(laserResult, q, (laserFileName||'Pièce'));
   return out;
 }
+let laserNestCache = { key:'', res:null };
 function laserNestCompute(){
   const parts = laserNestParts(); if(!parts.length) return null;
   const L = laserDevis.toleL||2000, W = laserDevis.toleW||1000, gap = laserDevis.toleGap||0;
-  let remaining = parts.map(p=>({ w:p.w, h:p.h, net:p.net }));
-  const strategies = [ (a,b)=>(b.w*b.h)-(a.w*a.h), (a,b)=>Math.max(b.w,b.h)-Math.max(a.w,a.h), (a,b)=>Math.min(b.w,b.h)-Math.min(a.w,a.h), (a,b)=>(b.w+b.h)-(a.w+a.h) ];
-  const sheets = [], tooBig = [];
-  remaining = remaining.filter(p=>{ const ok = (p.w<=L && p.h<=W) || (p.h<=L && p.w<=W); if(!ok) tooBig.push(p); return ok; });
-  while(remaining.length && sheets.length<200){
-    let best = null;
-    strategies.forEach(cmp=>{ const res = packMaxRects(L, W, remaining.slice().sort(cmp), gap); const u = res.placed.reduce((a,q)=>a+q.w*q.h,0); const sc = u*1000+res.placed.length; if(!best || sc>best.sc) best = { ...res, sc }; });
-    if(!best.placed.length) break;
-    sheets.push(best.placed); remaining = best.unplaced;
-  }
-  const netUtile = parts.filter(p=>!tooBig.includes(p)).reduce((a,p)=>a+p.net,0), rectUtile = sheets.reduce((a,sh)=>a+sh.reduce((b,q)=>b+q.w*q.h,0),0);
+  const key = JSON.stringify([L,W,gap,parts.map(p=>[p.sk,Math.round(p.w*10),Math.round(p.h*10),Math.round(p.net)])]);
+  let R; if(laserNestCache.key===key) R = laserNestCache.res; else { R = nestOptimize(L, W, gap, parts, {}); laserNestCache = { key, res:R }; }
+  const placedParts = R.sheets.reduce((a,sh)=>a+sh.placed.length,0);
+  const netUtile = R.sheets.reduce((a,sh)=>a+sh.placed.reduce((b,q)=>b+(q.net||0),0),0), rectUtile = R.sheets.reduce((a,sh)=>a+sh.placed.reduce((b,q)=>b+q.w*q.h,0),0);
   const mat = getMatiere(laserParams.matiere), prixKg = laserDevis.prixKgMatiere!=null ? laserDevis.prixKgMatiere : mat.prixKg, kgM2 = laserParams.epaisseur*mat.densite; // kg par m² (ép. mm × densité g/cm³)
-  const surfTole = L*W*sheets.length;
-  return { L, W, gap, nbPieces: parts.length, nbSheets: sheets.length, unplaced: remaining.length+tooBig.length, tooBig: tooBig.length, netUtile, rectUtile, surfTole,
+  const surfTole = L*W*R.sheets.length;
+  return { L, W, gap, nbPieces: parts.length, nbSheets: R.sheets.length, unplaced: R.unplaced.length, netUtile, rectUtile, surfTole, sheets:R.sheets, method:R.method, usedLength:R.usedLength, rectMeasure:R.rectMeasure, rectSheets:R.rectSheets,
     tauxRect: surfTole? rectUtile/surfTole : 0, tauxNet: surfTole? netUtile/surfTole : 0, kgTole: surfTole/1e6*kgM2, eurTole: surfTole/1e6*kgM2*prixKg, kgUtile: netUtile/1e6*kgM2, eurUtile: netUtile/1e6*kgM2*prixKg,
     kgChute: (surfTole-netUtile)/1e6*kgM2, eurChute: (surfTole-netUtile)/1e6*kgM2*prixKg, prixKg };
 }
@@ -4831,10 +4904,12 @@ ${(()=>{ const N = laserNestCompute(); if(!N) return ''; const n1 = v=>(Math.rou
           </div>
           <div style="font-size:13px;line-height:1.7;border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px;background:var(--bg);">
             <b>${N.nbPieces} pièce${N.nbPieces>1?'s':''}</b> rangées sur <b>${N.nbSheets} tôle${N.nbSheets>1?'s':''}</b> de ${N.L} × ${N.W} mm (${N.unplaced?'<span style="color:var(--danger);">'+N.unplaced+' pièce(s) ne rentre(nt) pas</span>':'toutes placées'}).<br>
+            Méthode : <b>${N.method}</b> · longueur de tôle utilisée : <b>${Math.round(N.usedLength)} mm</b>${N.rectMeasure!=null?` (par rectangles : ${Math.round(N.rectMeasure)} mm${N.rectSheets!==N.nbSheets?', '+N.rectSheets+' tôle(s)':''})`:''}.<br>
             Surface utile (pièces découpées, trous déduits) : <b>${cm(N.netUtile)}</b> — soit <b>${pc(N.tauxNet)}</b> de la tôle (${pc(N.tauxRect)} avec les rectangles englobants).<br>
             Matière : tôles entières <b>${N.kgTole.toFixed(1).replace('.',',')} kg · ${eur(N.eurTole)}</b> · pièces seules ${N.kgUtile.toFixed(1).replace('.',',')} kg · ${eur(N.eurUtile)}<br>
             <span style="color:var(--ink-dim);">Chute estimée (tôle − pièces) : <b style="color:var(--ink);">${N.kgChute.toFixed(1).replace('.',',')} kg · ${eur(N.eurChute)}</b> à ${N.prixKg.toFixed(2).replace('.',',')} €/kg. Indicatif : non ajouté au prix du devis (choisis « Chute dans le prix final » pour l'ajouter).</span>
-          </div>`; })()}
+          </div>
+          ${N.sheets.slice(0,3).map((sh,i)=>`<div style="margin-top:10px;font-size:12px;color:var(--ink-dim);">Tôle ${i+1} / ${N.nbSheets} — ${sh.placed.length} pièce${sh.placed.length>1?'s':''}</div><div style="overflow-x:auto;">${nestSheetSvg(sh, N.L, N.W, 760)}</div>`).join('')}${N.nbSheets>3?`<div style="font-size:12px;color:var(--ink-dim);margin-top:6px;">… ${N.nbSheets-3} autre(s) tôle(s) non dessinée(s).</div>`:''}`; })()}
         ${laserResult.netArea && !(laserResult.step && laserResult.step.pieces>1) ? `<h3 style="font-family:var(--display);font-size:14px;letter-spacing:.3px;margin:18px 0 8px;color:var(--ink-dim);">Pièce et chute dans le rectangle</h3>
         <div style="border:1px solid var(--line);border-radius:var(--radius);padding:10px;background:var(--bg);">${buildChuteSvg(laserResult.netArea)}</div>
         <div style="font-size:12px;color:var(--ink-dim);margin:8px 0 14px;"><span style="display:inline-block;width:10px;height:10px;background:#7fb7d9;border:1px solid #1f5f8b;vertical-align:middle;"></span> Pièce ${(dv.surfReelle/100).toFixed(1).replace('.',',')} cm² (${(100*dv.surfReelle/dv.surfRect).toFixed(1).replace('.',',')} %) · <span style="display:inline-block;width:10px;height:10px;background:repeating-linear-gradient(45deg,#c0392b55,#c0392b55 2px,transparent 2px,transparent 4px);border:1px dashed #c0392b;vertical-align:middle;"></span> Chute ${(dv.chute/100).toFixed(1).replace('.',',')} cm² (${(100*dv.chute/dv.surfRect).toFixed(1).replace('.',',')} %) · Rectangle exact ${dv.largeur.toFixed(1).replace('.',',')} × ${dv.hauteur.toFixed(1).replace('.',',')} mm</div>` : ''}
