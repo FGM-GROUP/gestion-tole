@@ -454,6 +454,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
+   v7.0 (15/12) Devis découpe laser : sélection des découpes par épaisseur et retrait des composants (pièces décochées)
    v6.9 (15/12) diamètre extérieur du tube modifiable (onglet Cintrage) ; lecture du diamètre améliorée.
    v6.9 (15/12) STEP tube : lecture directe de l'axe fourni dans le fichier (droites + arcs) — corrige les tubes en surfaces B-spline (ex. tube rigide pneumatique)
    v6.8 (11/12) Outillage de cintrage (galets Macri / Addison) dans Paramètres ; onglet Cintrage : rayons disponibles, calage sur l'outil le plus proche, colonne Outil (tableau et PDF)
@@ -474,7 +475,7 @@ let currentTab = 'inventaire';
    v5.2 (19/11) STEP : nombre de plis calculé (plis distincts, pièces cumulées) et affiché dans les résultats
    v5.1 (19/11) STEP à plusieurs pièces (sélection ou somme), épaisseur lue sur la face opposée, K par défaut 0,35 validé sur un plan CATIA
    v5.0 (19/11) Nouvel onglet Cintrage « Tube cintré (STEP) » (viewer 3D, points d'intersection, LRA, export Excel) ; Découpe laser : lecture STEP de tôle pliée avec calcul du développé (facteur K) */
-const APP_VERSION = '6.9';
+const APP_VERSION = '7.0';
 const APP_VERSION_DATE = '15/12/2026';
 
 /* ---------------------------------------------------------
@@ -3377,6 +3378,8 @@ let laserStepModel = null; // topologie du STEP chargé (pour recalculer le dév
 let laserStepK = 0.35; // calibré sur un plan CATIA (développés à 0,1 mm près)
 let laserStepResults = []; // un développé par pièce du STEP
 let laserStepSel = 'all'; // pièce affichée : indice ou 'all'
+let laserStepOff = new Set(); // pièces retirées du devis (composants, visserie…)
+let laserStepEp = 'all'; // filtre par épaisseur : 'all' ou une épaisseur (mm)
 
 const LASER_PRESETS = {
   'Acier':      { 1: 6000, 2: 4000, 3: 3000, 5: 1800, 8: 1000 },
@@ -4240,7 +4243,9 @@ function laserStepBuild(){
   if(!okIdx.length) throw new Error(laserStepResults[0].error);
   if(laserStepSel!=='all' && (laserStepSel>=laserStepResults.length || laserStepResults[laserStepSel].error)) laserStepSel = okIdx.length>1 ? 'all' : okIdx[0];
   if(okIdx.length===1) laserStepSel = okIdx[0];
-  const rep = []; okIdx.forEach(i=>{ const q = Math.max(1, Math.min(20, laserDossier.qty[i]||1)); for(let k=0;k<q;k++) rep.push(laserStepResults[i]); });
+  let selIdx = okIdx.filter(i=>!laserStepOff.has(i) && (laserStepEp==='all' || Math.abs(laserStepResults[i].step.thickness-laserStepEp)<0.01));
+  if(!selIdx.length) selIdx = okIdx; // sécurité : jamais une sélection vide
+  const rep = []; selIdx.forEach(i=>{ const q = Math.max(1, Math.min(20, laserDossier.qty[i]||1)); for(let k=0;k<q;k++) rep.push(laserStepResults[i]); });
   laserResult = laserStepSel==='all' ? stepSheetCombine(rep) : laserStepResults[laserStepSel];
 }
 
@@ -4666,6 +4671,19 @@ function renderDecoupeLaser(){
           <option value="all" ${laserStepSel==='all'?'selected':''}>Toutes les pièces${laserDossier.qty.some(q=>q>1)?' (avec les quantités de l\'assemblage)':' (somme)'}</option>
           ${laserStepResults.map((r,i)=> r.error ? `<option value="${i}" disabled>Pièce ${i+1} — non dépliable</option>` : `<option value="${i}" ${laserStepSel===i?'selected':''}>${laserDossier.names[i]?escapeHtml(laserDossier.names[i]):'Pièce '+(i+1)}${laserDossier.qty[i]>1?' × '+laserDossier.qty[i]:''} — ${(r.bbox.maxX-r.bbox.minX).toFixed(1).replace('.',',')} × ${(r.bbox.maxY-r.bbox.minY).toFixed(1).replace('.',',')} mm, ép. ${r.step.thickness} mm</option>`).join('')}
         </select></div>
+        ${laserStepResults.length>1 ? (()=>{
+          const eps = [...new Set(laserStepResults.filter(r=>!r.error).map(r=>r.step.thickness))].sort((a,b)=>a-b);
+          const inSel = i => !laserStepOff.has(i) && (laserStepEp==='all' || Math.abs(laserStepResults[i].step.thickness-laserStepEp)<0.01);
+          const chosen = laserStepResults.map((r,i)=>(!r.error && inSel(i))?r.step.thickness:null).filter(x=>x!=null);
+          const mixed = new Set(chosen).size>1;
+          return `<div style="margin:12px 0 0;">
+            <div class="field" style="max-width:420px;margin:0 0 8px;"><label>Découpes à chiffrer — par épaisseur</label><select id="laser-ep-filter"><option value="all" ${laserStepEp==='all'?'selected':''}>Toutes les épaisseurs</option>${eps.map(e=>`<option value="${e}" ${laserStepEp===e?'selected':''}>${String(e).replace('.',',')} mm uniquement</option>`).join('')}</select></div>
+            <div style="font-size:12px;color:var(--ink-dim);margin-bottom:4px;">Décoche une pièce pour l'enlever du devis (composant, visserie, pièce achetée…)</div>
+            <div style="border:1px solid var(--line);border-radius:var(--radius);max-height:240px;overflow:auto;">
+              ${laserStepResults.map((r,i)=>`<label style="display:flex;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--line);font-size:12px;${r.error?'opacity:.5;':''}"><input type="checkbox" class="laser-inc" data-i="${i}" ${(!r.error && !laserStepOff.has(i))?'checked':''} ${r.error?'disabled':''}> <span style="flex:1;${!r.error&&!inSel(i)?'text-decoration:line-through;color:var(--ink-dim);':''}">${laserDossier.names[i]?escapeHtml(laserDossier.names[i]):'Pièce '+(i+1)}${laserDossier.qty[i]>1?' × '+laserDossier.qty[i]:''}</span><span style="color:var(--ink-dim);">${r.error?'non dépliable':(r.bbox.maxX-r.bbox.minX).toFixed(0)+' × '+(r.bbox.maxY-r.bbox.minY).toFixed(0)+' mm · ép. '+String(r.step.thickness).replace('.',',')+' mm'}</span></label>`).join('')}
+            </div>
+            ${mixed?`<div style="color:var(--danger);font-size:12px;margin-top:6px;">Les pièces retenues ont des épaisseurs différentes : la masse et le prix matière supposent une seule épaisseur. Filtre par épaisseur pour chiffrer chacune séparément.</div>`:''}
+          </div>`; })() : ''}
         ${laserStepResults.some(r=>r.error) ? `<div style="color:var(--danger);font-size:12px;margin-top:6px;">${laserStepResults.map((r,i)=>r.error?'Pièce '+(i+1)+' : '+escapeHtml(r.error):'').filter(Boolean).join('<br>')}</div>` : ''}` : ''}
         <div class="field" style="margin:10px 0 0;max-width:260px;"><label>Facteur K (pli)</label><input type="number" id="laser-k" step="0.01" min="0" max="0.5" value="${laserStepK}"></div>
         <div style="color:var(--ink-dim);font-size:11px;margin-top:6px;">Longueur de pli à plat = (rayon intérieur + K × épaisseur) × angle. K ≈ 0,33 à 0,45 selon la matière et l'outil de pliage.</div>
@@ -4876,7 +4894,7 @@ function renderDecoupeLaser(){
         if(isStep){
           laserStepModel = stepSheetParse(text);
           laserPdf = { name:'', buf:null, clusters:null, error:'', loading:false };
-          laserStepSel = 'all';
+          laserStepSel = 'all'; laserStepOff = new Set(); laserStepEp = 'all';
           // noms des pièces et quantités (nombre d'occurrences dans l'assemblage), sinon nomenclature du plan
           const prod = (text.match(/PRODUCT\('[^']*','[^']*'/g)||[]).map(x=>/PRODUCT\('([^']*)'/.exec(x)[1].replace(/_+$/,'')); const n = laserStepModel.solids.length;
           const names = prod.length>n ? prod.slice(prod.length-n) : prod; const occ = {};
@@ -4914,6 +4932,10 @@ function renderDecoupeLaser(){
   const laserPdfIn = document.getElementById('laser-pdf');
   if(laserPdfIn) laserPdfIn.onchange = async (e)=>{ const f = e.target.files[0]; if(!f) return; laserPdf = { name:f.name, buf:null, clusters:null, error:'', loading:true }; renderDecoupeLaser(); await laserPdfLoad(f); renderDecoupeLaser(); };
   const laserPiece = document.getElementById('laser-piece');
+  const epF = document.getElementById('laser-ep-filter');
+  if(epF) epF.onchange = ()=>{ laserStepEp = epF.value==='all' ? 'all' : parseFloat(epF.value); laserStepSel = 'all'; laserDevis.qte = 1; laserDevis.plisOverride = null;
+    try{ laserStepBuild(); if(laserStepEp!=='all'){ laserParams.epaisseur = laserStepEp; const np = nearestPresetEp(laserParams.matiere, laserStepEp); const pr = (LASER_PRESETS[laserParams.matiere]||{})[np]; if(pr) laserParams.vitesse = pr; } }catch(err){ toast(err.message); } renderDecoupeLaser(); };
+  document.querySelectorAll('.laser-inc').forEach(cb=>{ cb.onchange = ()=>{ const i = +cb.dataset.i; if(cb.checked) laserStepOff.delete(i); else laserStepOff.add(i); laserStepSel = 'all'; laserDevis.qte = 1; laserDevis.plisOverride = null; try{ laserStepBuild(); }catch(err){ toast(err.message); } renderDecoupeLaser(); }; });
   if(laserPiece) laserPiece.onchange = ()=>{ laserStepSel = laserPiece.value==='all' ? 'all' : parseInt(laserPiece.value,10); laserDevis.plisOverride = null; laserDevis.qte = laserStepSel==='all' ? 1 : (laserDossier.qty[laserStepSel]||1); try{ laserStepBuild(); }catch(err){ toast(err.message); } renderDecoupeLaser(); };
   const laserK = document.getElementById('laser-k');
   if(laserK) laserK.onchange = ()=>{
