@@ -454,6 +454,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
+   v7.4 (15/12) Devis laser : perçages DXF comptés par contour (et non par segment) ; rectangle englobant minimal (pièce tournée dans le DXF), composants (écrous…) retirés automatiquement du STEP
    v7.3 (15/12) Imbrication de forme (contours réels DXF/STEP, rotations 0/90/180/270°) dans Imbrication et Devis laser, comparée au rangement par rectangles
    v7.2 (15/12) Devis laser : imbrication indicative sur tôle 2000×1000 (surface utile, nb de tôles, chute) ; chute non facturée par défaut (option)
    v7.1 (15/12) Devis découpe laser : ligne « Chute » (rectangle englobant − surface réelle) facturée au prix matière, % réglable
@@ -478,7 +479,7 @@ let currentTab = 'inventaire';
    v5.2 (19/11) STEP : nombre de plis calculé (plis distincts, pièces cumulées) et affiché dans les résultats
    v5.1 (19/11) STEP à plusieurs pièces (sélection ou somme), épaisseur lue sur la face opposée, K par défaut 0,35 validé sur un plan CATIA
    v5.0 (19/11) Nouvel onglet Cintrage « Tube cintré (STEP) » (viewer 3D, points d'intersection, LRA, export Excel) ; Découpe laser : lecture STEP de tôle pliée avec calcul du développé (facteur K) */
-const APP_VERSION = '7.3';
+const APP_VERSION = '7.4';
 const APP_VERSION_DATE = '15/12/2026';
 
 /* ---------------------------------------------------------
@@ -1571,7 +1572,7 @@ function parseDxfBoundingBox(text){
   // Contour réel de la pièce (gravures et grands arcs exclus) quand il est exploitable
   try{
     const na = laserNetArea(dxf.entities||[]);
-    if(na && na.bb) return { longueur: Math.round(na.bb.maxX-na.bb.minX), largeur: Math.round(na.bb.maxY-na.bb.minY), faces: nestFacesOf(na), net: na.net||null };
+    if(na && na.bb){ const mr = laserMinRect(na), ax = (na.bb.maxX-na.bb.minX)*(na.bb.maxY-na.bb.minY), use = mr && mr.area < 0.99*ax; return { longueur: Math.round(use?Math.max(mr.w,mr.h):na.bb.maxX-na.bb.minX), largeur: Math.round(use?Math.min(mr.w,mr.h):na.bb.maxY-na.bb.minY), faces: nestFacesOf(na), net: na.net||null }; }
   }catch(err){ console.warn('Contour DXF non exploitable, repli sur la boîte englobante', err); }
   let minX=Infinity, minY=Infinity, maxX=-Infinity, maxY=-Infinity;
   function pt(x,y){ if(x<minX)minX=x; if(x>maxX)maxX=x; if(y<minY)minY=y; if(y>maxY)maxY=y; }
@@ -3459,6 +3460,7 @@ let laserStepModel = null; // topologie du STEP chargé (pour recalculer le dév
 let laserStepK = 0.35; // calibré sur un plan CATIA (développés à 0,1 mm près)
 let laserStepResults = []; // un développé par pièce du STEP
 let laserStepSel = 'all'; // pièce affichée : indice ou 'all'
+let laserStepAuto = false, laserStepAutoOff = new Set(); // détection automatique des composants (écrous, inserts…) au chargement
 let laserStepOff = new Set(); // pièces retirées du devis (composants, visserie…)
 let laserStepEp = 'all'; // filtre par épaisseur : 'all' ou une épaisseur (mm)
 
@@ -3959,6 +3961,8 @@ function analyzeDxfForLaser(text){
   const bbox = isFinite(minX) ? { minX, minY, maxX, maxY } : { minX:0, minY:0, maxX:0, maxY:0 };
   let netArea = null;
   try{ netArea = laserNetArea(entities); }catch(err){ console.warn('Surface réelle non calculée', err); }
+  // Contours découpés en nombreux segments (lignes et arcs mis bout à bout) : un perçage par contour fermé, pas par segment
+  if(netArea && netArea.loops>=1 && pierces > 3*netArea.loops) pierces = netArea.loops;
   return { totalLength, pierces, entities, bbox, netArea };
 }
 
@@ -4155,9 +4159,31 @@ let laserDevis = { reference:'', client:'', qte:1, prixKgMatiere:null, programme
 
 
 // Pièces à imbriquer pour le devis : [{ w, h, net }] (rectangle englobant et surface réelle), quantités comprises
+
+// Rectangle englobant de surface minimale (pièce redressée) : indispensable pour un DXF dont la pièce est tournée dans le fichier
+function laserMinRect(na){
+  const f = nestFacesOf(na); if(!f) return null; if(na._mr) return na._mr;
+  const pts = []; f.forEach(x=>x.outer.forEach(q=>pts.push(q))); if(pts.length<3) return null;
+  // enveloppe convexe (la rotation n'a besoin que d'elle)
+  const P = pts.slice().sort((a,b)=>a.x-b.x||a.y-b.y), cr = (o,a,b)=>(a.x-o.x)*(b.y-o.y)-(a.y-o.y)*(b.x-o.x), lo = [], up = [];
+  P.forEach(q=>{ while(lo.length>=2 && cr(lo[lo.length-2],lo[lo.length-1],q)<=0) lo.pop(); lo.push(q); });
+  for(let i=P.length-1;i>=0;i--){ const q = P[i]; while(up.length>=2 && cr(up[up.length-2],up[up.length-1],q)<=0) up.pop(); up.push(q); }
+  const H = lo.slice(0,-1).concat(up.slice(0,-1)); let best = null;
+  const test = a=>{ const c = Math.cos(a), s2 = Math.sin(a); let mnx=1e18,mxx=-1e18,mny=1e18,mxy=-1e18; H.forEach(q=>{ const x = q.x*c+q.y*s2, y = -q.x*s2+q.y*c; mnx=Math.min(mnx,x); mxx=Math.max(mxx,x); mny=Math.min(mny,y); mxy=Math.max(mxy,y); }); const A = (mxx-mnx)*(mxy-mny); if(!best || A<best.area-1e-6) best = { a, w:mxx-mnx, h:mxy-mny, area:A, minX:mnx, minY:mny }; };
+  for(let i=0;i<H.length;i++){ const p0 = H[i], p1 = H[(i+1)%H.length]; test(Math.atan2(p1.y-p0.y, p1.x-p0.x)); } // un côté du rectangle minimal est toujours porté par une arête de l'enveloppe
+  test(0);
+  if(best && best.w<best.h){ /* grand côté en longueur */ }
+  na._mr = best ? { ...best, deg: ((best.a*180/Math.PI)%90+90)%90 } : null; return na._mr;
+}
+// Géométrie tournée pour que le rectangle minimal soit aligné sur les axes
+function laserRotNetArea(na, mr){
+  const c = Math.cos(mr.a), s2 = Math.sin(mr.a), mv = q=>({ x:(q.x*c+q.y*s2)-mr.minX, y:(-q.x*s2+q.y*c)-mr.minY });
+  const faces = nestFacesOf(na).map(f=>({ outer:f.outer.map(mv), holes:(f.holes||[]).map(h=>h.map(mv)) }));
+  return { net:na.net, faces, strips:(na.strips||[]).map(st=>st.map(mv)), outerPts:null, holePts:[], bb:{ minX:0, minY:0, maxX:mr.w, maxY:mr.h } };
+}
 function laserNestParts(){
   const out = [], q = Math.max(1, parseInt(laserDevis.qte)||1);
-  const add = (r, n, nom)=>{ if(!r || r.error) return; const bb = (r.netArea && r.netArea.bb) ? r.netArea.bb : r.bbox; const w = bb.maxX-bb.minX, h = bb.maxY-bb.minY, net = r.netArea ? r.netArea.net : w*h; const faces = r.netArea ? nestFacesOf(r.netArea) : null; for(let k=0;k<n;k++) out.push({ w, h, net, faces, nom: nom||'Pièce', sk: nom||'p' }); };
+  const add = (r, n, nom)=>{ if(!r || r.error) return; const bb = (r.netArea && r.netArea.bb) ? r.netArea.bb : r.bbox; let w = bb.maxX-bb.minX, h = bb.maxY-bb.minY; const mr = r.netArea ? laserMinRect(r.netArea) : null; if(mr && mr.area < 0.99*w*h){ w = mr.w; h = mr.h; } const net = r.netArea ? r.netArea.net : w*h; const faces = r.netArea ? nestFacesOf(r.netArea) : null; for(let k=0;k<n;k++) out.push({ w, h, net, faces, nom: nom||'Pièce', sk: nom||'p' }); };
   if(laserStepResults.length && laserResult && laserResult.step){
     const okIdx = laserStepResults.map((r,i)=>r.error?-1:i).filter(i=>i>=0);
     if(laserStepSel==='all'){
@@ -4185,7 +4211,9 @@ function laserDevisCompute(calc){
   const d = laserDevis;
   const qte = Math.max(1, parseInt(d.qte)||1);
   const bb = (laserResult.netArea && laserResult.netArea.bb) ? laserResult.netArea.bb : laserResult.bbox; // rectangle exact du contour de la pièce (gravures exclues)
-  const largeur = Math.max(0, bb.maxX-bb.minX), hauteur = Math.max(0, bb.maxY-bb.minY);
+  let largeur = Math.max(0, bb.maxX-bb.minX), hauteur = Math.max(0, bb.maxY-bb.minY);
+  const axisDims = [largeur, hauteur], mrect = laserResult.netArea ? laserMinRect(laserResult.netArea) : null, usesMin = !!(mrect && mrect.area < 0.99*largeur*hauteur);
+  if(usesMin){ largeur = mrect.w; hauteur = mrect.h; }
   const mat = getMatiere(laserParams.matiere);
   const surfReelle = laserResult.netArea ? laserResult.netArea.net : null;
   const surfRect = largeur*hauteur;
@@ -4221,7 +4249,7 @@ function laserDevisCompute(calc){
   const sousTotal = lignes.reduce((sum,l)=>sum+l.total,0);
   const margeEur = sousTotal*(d.marge||0);
   const totalHt = sousTotal + margeEur;
-  return { chuteMm2, chuteKg, chuteUnit, avecChute, nbPlis, nbPlisAuto, qte, largeur, hauteur, chute: surfRect-(surfReelle||0), surfReelle, surfRect, useReelle, poidsUnit, prixKg, tempsUnitMin, corrige: !!L, lignes, sousTotal, margeEur, totalHt, prixPiece: totalHt/qte };
+  return { usesMin, minDeg: mrect?mrect.deg:0, axisDims, chuteMm2, chuteKg, chuteUnit, avecChute, nbPlis, nbPlisAuto, qte, largeur, hauteur, chute: surfRect-(surfReelle||0), surfReelle, surfRect, useReelle, poidsUnit, prixKg, tempsUnitMin, corrige: !!L, lignes, sousTotal, margeEur, totalHt, prixPiece: totalHt/qte };
 }
 
 function laserDevisCsv(dv){
@@ -4357,6 +4385,11 @@ function laserStepBuild(){
   if(!okIdx.length) throw new Error(laserStepResults[0].error);
   if(laserStepSel!=='all' && (laserStepSel>=laserStepResults.length || laserStepResults[laserStepSel].error)) laserStepSel = okIdx.length>1 ? 'all' : okIdx[0];
   if(okIdx.length===1) laserStepSel = okIdx[0];
+  if(laserStepAuto){ laserStepAuto = false; laserStepAutoOff = new Set();
+    // un « composant » n'est pas une tôle : épaisseur supérieure à la moitié de sa plus petite dimension (écrou, insert, entretoise…)
+    const main = okIdx.reduce((m,i)=>(laserStepResults[i].netArea?laserStepResults[i].netArea.net:0) > (laserStepResults[m].netArea?laserStepResults[m].netArea.net:0) ? i : m, okIdx[0]);
+    okIdx.forEach(i=>{ if(i===main) return; const r = laserStepResults[i], d = Math.min(r.bbox.maxX-r.bbox.minX, r.bbox.maxY-r.bbox.minY); if(r.step.thickness > 0.5*d || r.step.thickness > 6*laserStepResults[main].step.thickness) laserStepAutoOff.add(i); });
+    laserStepAutoOff.forEach(i=>laserStepOff.add(i)); }
   let selIdx = okIdx.filter(i=>!laserStepOff.has(i) && (laserStepEp==='all' || Math.abs(laserStepResults[i].step.thickness-laserStepEp)<0.01));
   if(!selIdx.length) selIdx = okIdx; // sécurité : jamais une sélection vide
   const rep = []; selIdx.forEach(i=>{ const q = Math.max(1, Math.min(20, laserDossier.qty[i]||1)); for(let k=0;k<q;k++) rep.push(laserStepResults[i]); });
@@ -4794,7 +4827,7 @@ function renderDecoupeLaser(){
             <div class="field" style="max-width:420px;margin:0 0 8px;"><label>Découpes à chiffrer — par épaisseur</label><select id="laser-ep-filter"><option value="all" ${laserStepEp==='all'?'selected':''}>Toutes les épaisseurs</option>${eps.map(e=>`<option value="${e}" ${laserStepEp===e?'selected':''}>${String(e).replace('.',',')} mm uniquement</option>`).join('')}</select></div>
             <div style="font-size:12px;color:var(--ink-dim);margin-bottom:4px;">Décoche une pièce pour l'enlever du devis (composant, visserie, pièce achetée…)</div>
             <div style="border:1px solid var(--line);border-radius:var(--radius);max-height:240px;overflow:auto;">
-              ${laserStepResults.map((r,i)=>`<label style="display:flex;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--line);font-size:12px;${r.error?'opacity:.5;':''}"><input type="checkbox" class="laser-inc" data-i="${i}" ${(!r.error && !laserStepOff.has(i))?'checked':''} ${r.error?'disabled':''}> <span style="flex:1;${!r.error&&!inSel(i)?'text-decoration:line-through;color:var(--ink-dim);':''}">${laserDossier.names[i]?escapeHtml(laserDossier.names[i]):'Pièce '+(i+1)}${laserDossier.qty[i]>1?' × '+laserDossier.qty[i]:''}</span><span style="color:var(--ink-dim);">${r.error?'non dépliable':(r.bbox.maxX-r.bbox.minX).toFixed(0)+' × '+(r.bbox.maxY-r.bbox.minY).toFixed(0)+' mm · ép. '+String(r.step.thickness).replace('.',',')+' mm'}</span></label>`).join('')}
+              ${laserStepResults.map((r,i)=>`<label style="display:flex;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--line);font-size:12px;${r.error?'opacity:.5;':''}"><input type="checkbox" class="laser-inc" data-i="${i}" ${(!r.error && !laserStepOff.has(i))?'checked':''} ${r.error?'disabled':''}> <span style="flex:1;${!r.error&&!inSel(i)?'text-decoration:line-through;color:var(--ink-dim);':''}">${laserDossier.names[i]?escapeHtml(laserDossier.names[i]):'Pièce '+(i+1)}${laserDossier.qty[i]>1?' × '+laserDossier.qty[i]:''}${laserStepAutoOff.has(i)?' <em style="color:var(--ink-dim);">— composant détecté (écrou, insert…), retiré</em>':''}</span><span style="color:var(--ink-dim);">${r.error?'non dépliable':(r.bbox.maxX-r.bbox.minX).toFixed(0)+' × '+(r.bbox.maxY-r.bbox.minY).toFixed(0)+' mm · ép. '+String(r.step.thickness).replace('.',',')+' mm'}</span></label>`).join('')}
             </div>
             ${mixed?`<div style="color:var(--danger);font-size:12px;margin-top:6px;">Les pièces retenues ont des épaisseurs différentes : la masse et le prix matière supposent une seule épaisseur. Filtre par épaisseur pour chiffrer chacune séparément.</div>`:''}
           </div>`; })() : ''}
@@ -4895,7 +4928,8 @@ function renderDecoupeLaser(){
           </table>
         </div>
         <div style="font-size:12px;color:var(--ink-dim);margin:8px 0 12px;">Soit <b style="color:var(--ink);">${eur(dv.prixPiece)}</b> la pièce (frais fixes répartis sur ${dv.qte}). Matière calculée sur ${dv.useReelle?'la surface réelle':'le rectangle englobant'} (rectangle ${dv.largeur.toFixed(1)}×${dv.hauteur.toFixed(1)} mm ; ${dv.poidsUnit.toFixed(3)} kg/pièce) ; temps de découpe ${dv.tempsUnitMin.toFixed(2)} min/pièce${dv.corrige?' (corrigé d\'après ton historique)':' (estimation)'}. Les montants par défaut sont modifiables.</div>
-${(()=>{ const N = laserNestCompute(); if(!N) return ''; const n1 = v=>(Math.round(v*10)/10).toString().replace('.',','), pc = v=>n1(v*100)+' %', cm = v=>n1(v/100)+' cm²';
+${dv.usesMin ? `<div style="font-size:12px;color:var(--ink-dim);margin:10px 0;">Pièce tournée de <b style="color:var(--ink);">${String(Math.round(dv.minDeg*10)/10).replace('.',',')}°</b> dans le fichier : le rectangle englobant minimal est <b style="color:var(--ink);">${String(Math.round(dv.largeur*10)/10).replace('.',',')} × ${String(Math.round(dv.hauteur*10)/10).replace('.',',')} mm</b> (aligné sur les axes du fichier : ${String(Math.round(dv.axisDims[0]*10)/10).replace('.',',')} × ${String(Math.round(dv.axisDims[1]*10)/10).replace('.',',')} mm). Le prix matière « rectangle » et la chute utilisent le rectangle minimal.</div>` : ''}
+        ${(()=>{ const N = laserNestCompute(); if(!N) return ''; const n1 = v=>(Math.round(v*10)/10).toString().replace('.',','), pc = v=>n1(v*100)+' %', cm = v=>n1(v/100)+' cm²';
           return `<h3 style="font-family:var(--display);font-size:14px;letter-spacing:.3px;margin:18px 0 8px;color:var(--ink-dim);">Imbrication sur tôle — à titre indicatif</h3>
           <div class="grid3">
             <div class="field"><label>Tôle — longueur (mm)</label><input type="number" min="10" step="10" id="ld-tolel" value="${laserDevis.toleL}"></div>
@@ -4911,7 +4945,7 @@ ${(()=>{ const N = laserNestCompute(); if(!N) return ''; const n1 = v=>(Math.rou
           </div>
           ${N.sheets.slice(0,3).map((sh,i)=>`<div style="margin-top:10px;font-size:12px;color:var(--ink-dim);">Tôle ${i+1} / ${N.nbSheets} — ${sh.placed.length} pièce${sh.placed.length>1?'s':''}</div><div style="overflow-x:auto;">${nestSheetSvg(sh, N.L, N.W, 760)}</div>`).join('')}${N.nbSheets>3?`<div style="font-size:12px;color:var(--ink-dim);margin-top:6px;">… ${N.nbSheets-3} autre(s) tôle(s) non dessinée(s).</div>`:''}`; })()}
         ${laserResult.netArea && !(laserResult.step && laserResult.step.pieces>1) ? `<h3 style="font-family:var(--display);font-size:14px;letter-spacing:.3px;margin:18px 0 8px;color:var(--ink-dim);">Pièce et chute dans le rectangle</h3>
-        <div style="border:1px solid var(--line);border-radius:var(--radius);padding:10px;background:var(--bg);">${buildChuteSvg(laserResult.netArea)}</div>
+        <div style="border:1px solid var(--line);border-radius:var(--radius);padding:10px;background:var(--bg);">${(()=>{ const mr = laserMinRect(laserResult.netArea); return buildChuteSvg(mr && mr.area < 0.99*(laserResult.netArea.bb.maxX-laserResult.netArea.bb.minX)*(laserResult.netArea.bb.maxY-laserResult.netArea.bb.minY) ? laserRotNetArea(laserResult.netArea, mr) : laserResult.netArea); })()}</div>
         <div style="font-size:12px;color:var(--ink-dim);margin:8px 0 14px;"><span style="display:inline-block;width:10px;height:10px;background:#7fb7d9;border:1px solid #1f5f8b;vertical-align:middle;"></span> Pièce ${(dv.surfReelle/100).toFixed(1).replace('.',',')} cm² (${(100*dv.surfReelle/dv.surfRect).toFixed(1).replace('.',',')} %) · <span style="display:inline-block;width:10px;height:10px;background:repeating-linear-gradient(45deg,#c0392b55,#c0392b55 2px,transparent 2px,transparent 4px);border:1px dashed #c0392b;vertical-align:middle;"></span> Chute ${(dv.chute/100).toFixed(1).replace('.',',')} cm² (${(100*dv.chute/dv.surfRect).toFixed(1).replace('.',',')} %) · Rectangle exact ${dv.largeur.toFixed(1).replace('.',',')} × ${dv.hauteur.toFixed(1).replace('.',',')} mm</div>` : ''}
         <div class="modal-actions" style="justify-content:flex-start;margin-top:0;"><button class="btn primary" id="ld-csv">Exporter le devis en CSV</button></div>`;
         })()}
@@ -5030,7 +5064,7 @@ ${(()=>{ const N = laserNestCompute(); if(!N) return ''; const n1 = v=>(Math.rou
         if(isStep){
           laserStepModel = stepSheetParse(text);
           laserPdf = { name:'', buf:null, clusters:null, error:'', loading:false };
-          laserStepSel = 'all'; laserStepOff = new Set(); laserStepEp = 'all';
+          laserStepSel = 'all'; laserStepOff = new Set(); laserStepEp = 'all'; laserStepAuto = true; laserStepAutoOff = new Set();
           // noms des pièces et quantités (nombre d'occurrences dans l'assemblage), sinon nomenclature du plan
           const prod = (text.match(/PRODUCT\('[^']*','[^']*'/g)||[]).map(x=>/PRODUCT\('([^']*)'/.exec(x)[1].replace(/_+$/,'')); const n = laserStepModel.solids.length;
           const names = prod.length>n ? prod.slice(prod.length-n) : prod; const occ = {};
