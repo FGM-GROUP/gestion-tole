@@ -2185,7 +2185,9 @@ function parseStepTubeWire(text){
   let rOut = rs.length ? rs.reduce((a,b)=>a+b,0)/rs.length : 0;
   { // plus grand rayon bien représenté parmi les points du fichier situés le long des droites (peau extérieure du tube)
     const bins = {}; Object.values(E).forEach(e=>{ if(e.type!=='CARTESIAN_POINT') return; const pp = nums(e.args); if(pp.length<3) return;
-      for(let k=0;k<lines.length;k++){ const ab = v3.sub(lines[k].B,lines[k].A), len = v3.len(ab), t = v3.dot(v3.sub(pp,lines[k].A),lines[k].d)/len; if(t>0.02 && t<0.98){ const dd = dist(pp,lines[k].A,lines[k].d); if(dd>0.3 && dd<12){ const b = Math.round(dd*10); bins[b] = (bins[b]||0)+1; } } } });
+      let bk = -1, bd = 1e9; for(let k=0;k<lines.length;k++){ const dd = dist(pp,lines[k].A,lines[k].d); if(dd<bd){ bd = dd; bk = k; } }
+      const len = v3.len(v3.sub(lines[bk].B,lines[bk].A)), t = v3.dot(v3.sub(pp,lines[bk].A),lines[bk].d)/len; // seul compte le tronçon droit le plus proche
+      if(t>0.02 && t<0.98 && bd>0.3 && bd<12){ const b = Math.round(bd*10); bins[b] = (bins[b]||0)+1; } });
     const ks = Object.keys(bins).map(Number); if(ks.length){ const mx = Math.max(...ks.map(k=>bins[k])); const good = ks.filter(k=>bins[k]>=0.25*mx && k>=3); if(good.length){ const big = Math.max(...good)/10; if(big>rOut) rOut = big; } } }
   if(!(rOut>0.3)) throw new Error('Diamètre du tube introuvable.');
   return { points:pts, radii, OD:Math.round(2*rOut*100)/100, ID:null, fromAxis:true };
