@@ -454,6 +454,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
+   v7.6 (18/12) composants du STEP détaillés par type (écrou, vis, rivet, rondelle, entretoise, goujon…) avec dimensions et nomenclature
    v7.5 (17/12) imbrication : choix du mode (optimisée / à 90° / droite) ; devis laser rangé par opération (prise en charge, laser, pliage, soudure) + programme pliage ; volet « Composants » (hors tôle) dans le développé STEP
    v7.4 (15/12) Devis laser : perçages DXF comptés par contour (et non par segment) ; rectangle englobant minimal (pièce tournée dans le DXF), composants (écrous…) retirés automatiquement du STEP
    v7.3 (15/12) Imbrication de forme (contours réels DXF/STEP, rotations 0/90/180/270°) dans Imbrication et Devis laser, comparée au rangement par rectangles
@@ -480,8 +481,8 @@ let currentTab = 'inventaire';
    v5.2 (19/11) STEP : nombre de plis calculé (plis distincts, pièces cumulées) et affiché dans les résultats
    v5.1 (19/11) STEP à plusieurs pièces (sélection ou somme), épaisseur lue sur la face opposée, K par défaut 0,35 validé sur un plan CATIA
    v5.0 (19/11) Nouvel onglet Cintrage « Tube cintré (STEP) » (viewer 3D, points d'intersection, LRA, export Excel) ; Découpe laser : lecture STEP de tôle pliée avec calcul du développé (facteur K) */
-const APP_VERSION = '7.5';
-const APP_VERSION_DATE = '17/12/2026';
+const APP_VERSION = '7.6';
+const APP_VERSION_DATE = '18/12/2026';
 
 /* ---------------------------------------------------------
    🔧 CONFIGURATION — collez ici les valeurs de votre projet Firebase
@@ -2012,6 +2013,83 @@ function stepParseEntities(text){
   let m;
   while((m = re.exec(body))) ents[m[1]] = { type:m[2], args:m[3] };
   return ents;
+}
+
+/* ---------------------------------------------------------
+   TYPE DE COMPOSANT — reconnaît écrou, vis, rivet, rondelle, entretoise, goujon… à partir de la géométrie
+   (faces planes / cylindriques / coniques / toriques / sphériques d'un solide) ; le nom du solide sert d'abord s'il est explicite.
+--------------------------------------------------------- */
+const COMP_NOMS = [ [/ecrou|écrou|\bnut\b|\bHM\d|\bNYLSTOP/i,'Écrou'], [/rondelle|washer|\bgrower\b/i,'Rondelle'], [/rivet|\bpop\b/i,'Rivet'], [/\bvis\b|screw|bolt|boulon|\bCHC\b|\bTH\b|\bTF\b|\bTCB\b/i,'Vis'], [/goujon|\bstud\b|axe\b|pion\b|pin\b/i,'Goujon / axe'], [/entretoise|spacer|bague|douille|sleeve/i,'Entretoise / bague'], [/insert|sertir|\bclinch/i,'Insert'], [/clip|agrafe|collier/i,'Clip / collier'], [/joint|seal|\bo-?ring\b/i,'Joint'], [/bouchon|cap\b|obturateur/i,'Bouchon'] ];
+function compKindOf(i){ const k = laserStepModel && laserStepModel.kinds && laserStepModel.kinds.length===laserStepResults.length ? laserStepModel.kinds[i] : null; return k || null; }
+function stepComponentKinds(text){
+  const E = stepParseEntities(text);
+  const clean = s => s.replace(/'[^']*'/g,'');
+  const refs = s => (clean(s).match(/#\d+/g)||[]).map(x=>x.slice(1));
+  const nums = s => (clean(s).replace(/#\d+/g,'').match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g)||[]).map(parseFloat);
+  const point = id => { const e=E[id]; if(!e) return null; const n=nums(e.args); return n.length>=3 ? n.slice(0,3) : null; };
+  const place = id => { const e=E[id]; if(!e||e.type!=='AXIS2_PLACEMENT_3D') return null; const r=refs(e.args); const loc=point(r[0]), z=r[1]?point(r[1]):null; return (loc&&z) ? { loc, z:v3.unit(z) } : null; };
+  const f1 = x=>String(Math.round(x*10)/10).replace('.',',');
+  const out = [];
+  Object.values(E).forEach(sol=>{
+    if(sol.type!=='MANIFOLD_SOLID_BREP') return;
+    const name = (/^\s*'([^']*)'/.exec(sol.args)||[])[1]||'';
+    const shell = E[refs(sol.args)[0]]; const res = { kind:'Composant', detail:'', name };
+    out.push(res); if(!shell) return;
+    const planes=[], cyls=[], cones=[], tori=[], sph=[], pts=[]; let others=0;
+    refs(shell.args).forEach(fid=>{
+      const f=E[fid]; if(!f||f.type!=='ADVANCED_FACE') return; const r=refs(f.args), surf=E[r[r.length-1]]; if(!surf) return;
+      const pl = place(refs(surf.args)[0]), n = nums(surf.args);
+      if(surf.type==='PLANE'&&pl) planes.push({ n:pl.z, P:pl.loc });
+      else if(surf.type==='CYLINDRICAL_SURFACE'&&pl) cyls.push({ a:pl.z, P:pl.loc, r:n[n.length-1] });
+      else if(surf.type==='CONICAL_SURFACE'&&pl) cones.push({ a:pl.z, P:pl.loc, r:n[0] });
+      else if(surf.type==='TOROIDAL_SURFACE'&&pl) tori.push({ a:pl.z, P:pl.loc });
+      else if(surf.type==='SPHERICAL_SURFACE'&&pl) sph.push({ P:pl.loc });
+      else others++;
+      r.slice(0,-1).forEach(bid=>{ const b=E[bid]; if(!b) return; const lp=E[refs(b.args)[0]]; if(!lp) return; refs(lp.args).forEach(oid=>{ const oe=E[oid]; if(!oe) return; const ed=E[refs(oe.args)[0]]; if(!ed) return; refs(ed.args).slice(0,2).forEach(vid=>{ const v=E[vid]; if(v&&v.type==='VERTEX_POINT'){ const p=point(refs(v.args)[0]); if(p) pts.push(p); } }); }); });
+    });
+    // 1) nom explicite
+    for(const [re,lab] of COMP_NOMS){ if(re.test(name.replace(/\\X2\\[0-9A-F]+\\X0\\/g,'e'))){ res.kind=lab; res.byName=true; break; } }
+    if(!pts.length) return;
+    // axe principal : celui qui porte le plus de cylindres (à défaut la normale des plans)
+    let A = null; const groups = [];
+    cyls.forEach(c=>{ let g = groups.find(g=>Math.abs(v3.dot(g.a,c.a))>0.9999); if(!g){ g={a:c.a,P:c.P,list:[]}; groups.push(g); } g.list.push(c); });
+    if(groups.length){ groups.sort((x,y)=>y.list.length-x.list.length); A = groups[0].a; }
+    else if(planes.length) A = planes[0].n; else return;
+    const P0 = groups.length ? groups[0].P : pts[0];
+    const ax = pts.map(p=>v3.dot(v3.sub(p,P0),A)); const L = Math.max(...ax)-Math.min(...ax);
+    const rad = pts.map(p=>{ const w=v3.sub(p,P0); return v3.len(v3.sub(w,v3.mul(A,v3.dot(w,A)))); });
+    const dim = (x,y)=> Math.abs(x-y)<0.02*Math.max(x,y,1);
+    const coax = groups.length ? groups[0].list.filter(c=>{ const w=v3.sub(c.P,P0); return v3.len(v3.sub(w,v3.mul(A,v3.dot(w,A))))<0.05; }) : [];
+    const radii = [...new Set(coax.map(c=>Math.round(c.r*100)/100))].sort((x,y)=>x-y);
+    // pans plans parallèles à l'axe (hexagone) : directions distinctes modulo ±
+    const side = planes.filter(p=>Math.abs(v3.dot(p.n,A))<0.02);
+    const dirs = []; side.forEach(p=>{ let d = dirs.find(d=>Math.abs(v3.dot(d.n,p.n))>0.99); if(!d){ d={n:p.n,c:0,ds:[]}; dirs.push(d); } d.c++; d.ds.push(v3.dot(v3.sub(p.P,P0),p.n)); });
+    const hex = dirs.length===3 && side.length>=6 && dirs.every(d=>d.c>=2) && Math.abs(v3.dot(dirs[0].n,dirs[1].n))<0.6 && Math.abs(v3.dot(dirs[0].n,dirs[1].n))>0.4;
+    const flats = hex ? Math.abs(Math.max(...dirs[0].ds)-Math.min(...dirs[0].ds)) : 0;
+    const Rmax = Math.max(...rad), OD = 2*Math.max(...radii, 0), ID = radii.length>1 ? 2*radii[0] : 0;
+    const domed = sph.length>0 || tori.length>0, cone = cones.length>0;
+    const n = (d)=> 'M'+String(Math.round(d)).replace('.',',');
+    let kind = null, detail = '';
+    if(hex){
+      const hole = radii.length && 2*radii[0] < flats*0.95 ? 2*radii[0] : 0, shaft = radii.length && 2*radii[radii.length-1] < flats*0.95 ? 2*radii[radii.length-1] : 0;
+      if(hole && L <= 1.4*flats && radii.length===1){ kind='Écrou hexagonal'; detail = `~${n(hole)} · ${f1(flats)} sur plats · ép. ${f1(L)}`; }
+      else if(shaft && L > 1.4*flats){ kind='Vis à tête hexagonale'; detail = `~${n(shaft)} × ${f1(L)} (tête ${f1(flats)} sur plats)`; }
+      else if(!radii.length || L<=1.4*flats){ kind='Écrou hexagonal'; detail = `${f1(flats)} sur plats · ép. ${f1(L)}`; }
+      else { kind='Pièce hexagonale'; detail = `${f1(flats)} sur plats × ${f1(L)}`; }
+    } else if(radii.length){
+      const Dmax = 2*Rmax;
+      if(radii.length>=2 && (domed||cone) && L>0.8*Dmax){ kind = cone ? 'Vis à tête fraisée' : 'Rivet / vis à tête bombée'; detail = `~${n(2*radii[0]<Dmax?2*radii[radii.length-2]:Dmax)} × ${f1(L)} (tête Ø${f1(Dmax)})`; }
+      else if(radii.length>=2 && side.length===0 && planes.length>=2 && L>0.8*Dmax && coax.length>=3 && planes.length>=4){ kind='Vis (tête cylindrique)'; detail = `Ø${f1(2*radii[radii.length-2])} × ${f1(L)} (tête Ø${f1(Dmax)})`; }
+      else if(planes.length>=2 && ID>0 && L < 0.35*Dmax){ kind='Rondelle'; detail = `Ø${f1(ID)} / Ø${f1(Dmax)} × ${f1(L)}`; }
+      else if(planes.length>=2 && ID>0){ kind='Entretoise / bague'; detail = `Ø${f1(ID)} / Ø${f1(Dmax)} × L ${f1(L)}`; }
+      else if(planes.length>=2 && L > 1.5*Dmax){ kind='Goujon / axe'; detail = `Ø${f1(Dmax)} × ${f1(L)}`; }
+      else if(planes.length>=2){ kind='Pion / pastille'; detail = `Ø${f1(Dmax)} × ${f1(L)}`; }
+    }
+    if(!res.byName){ res.kind = kind || 'Composant (non identifié)'; }
+    res.detail = detail || (res.byName ? '' : `${f1(Rmax*2)} × ${f1(L)}`);
+    if(res.byName && !res.detail && kind) res.detail = detail;
+  });
+  return out;
 }
 
 function parseStepTube(text){
@@ -3747,7 +3825,8 @@ function stepSheetParse(text){
     catch(err){ solids.push({ error: err.message, name:(solidDefs[gi]&&solidDefs[gi].name)||'', faceIdx:idxs }); }
   });
   if(!solids.some(x=>!x.error)) throw new Error(solids[0].error);
-  return { faces, edgeFaces, edgeInfo, loopPts, solids, distLine, newell };
+  let kinds = null; try{ kinds = stepComponentKinds(text); }catch(err){ console.warn('Type de composant non lu', err); }
+  return { faces, edgeFaces, edgeInfo, loopPts, solids, distLine, newell, kinds };
 }
 
 function stepSheetUnfold(M, K, si){
@@ -4654,9 +4733,10 @@ function renderDevStep(){
       </div>
       ${hasStep && laserStepAutoOff.size ? `<details style="margin-top:12px;border:1px solid var(--line);border-radius:var(--radius);padding:8px 12px;background:var(--bg);">
         <summary style="cursor:pointer;font-weight:600;font-size:13px;">Composants (hors tôle) — ${laserStepAutoOff.size} élément${laserStepAutoOff.size>1?'s':''} détecté${laserStepAutoOff.size>1?'s':''}</summary>
-        <div style="font-size:12px;color:var(--ink-dim);margin:8px 0;">Ces corps ne sont pas de la tôle (écrous, inserts, entretoises, visserie…) : ils sont écartés du développé et du devis laser. Ils servent à une nomenclature à part.</div>
-        <table style="min-width:420px;font-size:12px;"><thead><tr><th>Pièce</th><th>Repère</th><th>Dimensions (mm)</th><th>Épaisseur lue</th><th>Quantité</th></tr></thead><tbody>
-          ${[...laserStepAutoOff].sort((a,b)=>a-b).filter(i=>laserStepResults[i]&&!laserStepResults[i].error).map(i=>{ const r = laserStepResults[i]; return `<tr><td>Pièce ${i+1}</td><td>${esc(laserDossier.names[i]||'')}</td><td>${devF(r.bbox.maxX-r.bbox.minX)} × ${devF(r.bbox.maxY-r.bbox.minY)}</td><td>${devF(r.step.thickness)}</td><td>${(laserDossier.qty&&laserDossier.qty[i])||1}</td></tr>`; }).join('')}
+        <div style="font-size:12px;color:var(--ink-dim);margin:8px 0;">Ces corps ne sont pas de la tôle (écrous, inserts, entretoises, visserie…) : ils sont écartés du développé et du devis laser. Le type est déduit de la forme du solide (à vérifier) ; ils servent à une nomenclature à part.</div>
+        ${(()=>{ const cnt = {}; [...laserStepAutoOff].forEach(i=>{ const k = compKindOf(i); const lab = k?k.kind:'Composant'; cnt[lab] = (cnt[lab]||0) + ((laserDossier.qty&&laserDossier.qty[i])||1); }); return '<div style="font-size:13px;margin:0 0 8px;">Nomenclature : '+Object.keys(cnt).map(k=>'<b>'+cnt[k]+' ×</b> '+esc(k)).join(' · ')+'</div>'; })()}
+        <table style="min-width:420px;font-size:12px;"><thead><tr><th>Pièce</th><th>Type</th><th>Détail (mm)</th><th>Dimensions</th><th>Quantité</th></tr></thead><tbody>
+          ${[...laserStepAutoOff].sort((a,b)=>a-b).filter(i=>laserStepResults[i]&&!laserStepResults[i].error).map(i=>{ const r = laserStepResults[i]; const k = compKindOf(i); return `<tr><td>Pièce ${i+1}${laserDossier.names[i]?' — '+esc(laserDossier.names[i]):''}</td><td><b>${esc(k?k.kind:'Composant')}</b></td><td>${esc(k?k.detail:'')}</td><td>${devF(r.bbox.maxX-r.bbox.minX)} × ${devF(r.bbox.maxY-r.bbox.minY)}</td><td>${(laserDossier.qty&&laserDossier.qty[i])||1}</td></tr>`; }).join('')}
         </tbody></table>
       </details>` : ''}
     </div>
@@ -4854,8 +4934,8 @@ function renderDecoupeLaser(){
             <div class="field" style="max-width:420px;margin:0 0 8px;"><label>Découpes à chiffrer — par épaisseur</label><select id="laser-ep-filter"><option value="all" ${laserStepEp==='all'?'selected':''}>Toutes les épaisseurs</option>${eps.map(e=>`<option value="${e}" ${laserStepEp===e?'selected':''}>${String(e).replace('.',',')} mm uniquement</option>`).join('')}</select></div>
             <div style="font-size:12px;color:var(--ink-dim);margin-bottom:4px;">Décoche une pièce pour l'enlever du devis (composant, visserie, pièce achetée…)</div>
             <div style="border:1px solid var(--line);border-radius:var(--radius);max-height:240px;overflow:auto;">
-              ${(()=>{ const row = (r,i)=>`<label style="display:flex;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--line);font-size:12px;${r.error?'opacity:.5;':''}"><input type="checkbox" class="laser-inc" data-i="${i}" ${(!r.error && !laserStepOff.has(i))?'checked':''} ${r.error?'disabled':''}> <span style="flex:1;${!r.error&&!inSel(i)?'text-decoration:line-through;color:var(--ink-dim);':''}">${laserDossier.names[i]?escapeHtml(laserDossier.names[i]):'Pièce '+(i+1)}${laserDossier.qty[i]>1?' × '+laserDossier.qty[i]:''}${laserStepAutoOff.has(i)?' <em style="color:var(--ink-dim);">— composant détecté (écrou, insert…), retiré</em>':''}</span><span style="color:var(--ink-dim);">${r.error?'non dépliable':(r.bbox.maxX-r.bbox.minX).toFixed(0)+' × '+(r.bbox.maxY-r.bbox.minY).toFixed(0)+' mm · ép. '+String(r.step.thickness).replace('.',',')+' mm'}</span></label>`; const all = laserStepResults.map((r,i)=>[r,i]), tol = all.filter(x=>!laserStepAutoOff.has(x[1])), comp = all.filter(x=>laserStepAutoOff.has(x[1]));
-                return tol.map(x=>row(x[0],x[1])).join('') + (comp.length ? `<div style="padding:6px 10px;font-size:11px;font-weight:600;background:var(--bg);border-bottom:1px solid var(--line);">Composants (hors tôle) — décochés par défaut</div>` + comp.map(x=>row(x[0],x[1])).join('') : ''); })()}
+              ${(()=>{ const row = (r,i)=>`<label style="display:flex;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--line);font-size:12px;${r.error?'opacity:.5;':''}"><input type="checkbox" class="laser-inc" data-i="${i}" ${(!r.error && !laserStepOff.has(i))?'checked':''} ${r.error?'disabled':''}> <span style="flex:1;${!r.error&&!inSel(i)?'text-decoration:line-through;color:var(--ink-dim);':''}">${laserDossier.names[i]?escapeHtml(laserDossier.names[i]):'Pièce '+(i+1)}${laserDossier.qty[i]>1?' × '+laserDossier.qty[i]:''}${laserStepAutoOff.has(i)?' <em style="color:var(--ink-dim);">— '+(compKindOf(i)?escapeHtml(compKindOf(i).kind)+(compKindOf(i).detail?' ('+escapeHtml(compKindOf(i).detail)+')':'')+', retiré':'composant détecté (écrou, insert…), retiré')+'</em>':''}</span><span style="color:var(--ink-dim);">${r.error?'non dépliable':(r.bbox.maxX-r.bbox.minX).toFixed(0)+' × '+(r.bbox.maxY-r.bbox.minY).toFixed(0)+' mm · ép. '+String(r.step.thickness).replace('.',',')+' mm'}</span></label>`; const all = laserStepResults.map((r,i)=>[r,i]), tol = all.filter(x=>!laserStepAutoOff.has(x[1])), comp = all.filter(x=>laserStepAutoOff.has(x[1]));
+                return tol.map(x=>row(x[0],x[1])).join('') + (comp.length ? `<div style="padding:6px 10px;font-size:11px;font-weight:600;background:var(--bg);border-bottom:1px solid var(--line);">Composants (hors tôle) — décochés par défaut · ${(()=>{ const cnt = {}; comp.forEach(x=>{ const k = compKindOf(x[1]); const lab = k?k.kind:'Composant'; cnt[lab] = (cnt[lab]||0)+((laserDossier.qty&&laserDossier.qty[x[1]])||1); }); return Object.keys(cnt).map(k=>cnt[k]+' × '+escapeHtml(k)).join(', '); })()}</div>` + comp.map(x=>row(x[0],x[1])).join('') : ''); })()}
             </div>
             ${mixed?`<div style="color:var(--danger);font-size:12px;margin-top:6px;">Les pièces retenues ont des épaisseurs différentes : la masse et le prix matière supposent une seule épaisseur. Filtre par épaisseur pour chiffrer chacune séparément.</div>`:''}
           </div>`; })() : ''}
