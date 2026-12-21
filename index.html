@@ -348,7 +348,8 @@
     </div>
     <div class="nav-group">
       <div class="nav-group-title">Cintrage</div>
-      <button class="nav-btn" data-tab="cintrage"><span class="num">09</span> Tube cintré (STEP)</button>
+      <button class="nav-btn" data-tab="cintrage"><span class="num">09</span> Tube cintré</button>
+      <button class="nav-btn" data-tab="cintragehist"><span class="num">09b</span> Suivi des cintrages</button>
     </div>
     <div class="nav-group">
       <div class="nav-group-title">Aéronautique</div>
@@ -454,6 +455,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
+   v7.9 (21/12) Cintrage : STEP retiré (PDF / Excel / CSV) ; nouvel onglet « Suivi des cintrages » (base d'apprentissage : tube, angles, rayons, droites, temps estimé / réel ; export CSV et JSON) comme pour le laser
    v7.8 (21/12) Cintrage : import d'un tableau de coordonnées (Excel .xlsx/.xls, CSV, ou PDF texte) en plus du STEP et du plan PDF ; Ø/paroi lus dans le nom du fichier (ex. « 8x6 »)
    v7.7 (18/12) facteur K automatique selon la matière, l'épaisseur et le rayon de pli (mode manuel conservé) ; listing des composants avec quantités (export CSV)
    v7.6 (18/12) composants du STEP détaillés par type (écrou, vis, rivet, rondelle, entretoise, goujon…) avec dimensions et nomenclature
@@ -483,7 +485,7 @@ let currentTab = 'inventaire';
    v5.2 (19/11) STEP : nombre de plis calculé (plis distincts, pièces cumulées) et affiché dans les résultats
    v5.1 (19/11) STEP à plusieurs pièces (sélection ou somme), épaisseur lue sur la face opposée, K par défaut 0,35 validé sur un plan CATIA
    v5.0 (19/11) Nouvel onglet Cintrage « Tube cintré (STEP) » (viewer 3D, points d'intersection, LRA, export Excel) ; Découpe laser : lecture STEP de tôle pliée avec calcul du développé (facteur K) */
-const APP_VERSION = '7.8';
+const APP_VERSION = '7.9';
 const APP_VERSION_DATE = '21/12/2026';
 
 /* ---------------------------------------------------------
@@ -538,7 +540,8 @@ function generateRef(matiere, nuance, epaisseur, longueur, largeur, excludeId){
   return `${base}-${String(next).padStart(3,'0')}`;
 }
 
-let unsubToles = null, unsubZones = null, unsubSettings = null, unsubEmbPieces = null, unsubEmbOutils = null, unsubLaserHist = null;
+let unsubToles = null, unsubZones = null, unsubSettings = null, unsubEmbPieces = null, unsubEmbOutils = null, unsubLaserHist = null, unsubCintrageHist = null;
+let cintrageHist = []; // suivi des cintrages réels (base d'apprentissage)
 let laserHist = []; // historique des découpes laser réelles (base d'apprentissage)
 
 function detachListeners(){
@@ -548,12 +551,13 @@ function detachListeners(){
   if(unsubEmbPieces){ unsubEmbPieces(); unsubEmbPieces = null; }
   if(unsubEmbOutils){ unsubEmbOutils(); unsubEmbOutils = null; }
   if(unsubLaserHist){ unsubLaserHist(); unsubLaserHist = null; }
+  if(unsubCintrageHist){ unsubCintrageHist(); unsubCintrageHist = null; }
 }
 
 async function loadData(){
   await new Promise((resolve)=>{
     let done = 0;
-    const TOTAL = 6;
+    const TOTAL = 7;
     const checkDone = ()=>{ done++; if(done>=TOTAL) resolve(); };
 
     unsubToles = db.collection('toles').onSnapshot(snap=>{
@@ -622,6 +626,14 @@ async function loadData(){
       else if(done>=TOTAL && currentTab === 'laserhist') renderLaserHist();
       checkDone();
     }, e=>{ console.error(e); laserHist = []; checkDone(); });
+
+    unsubCintrageHist = db.collection('cintrageHistorique').onSnapshot(snap=>{
+      cintrageHist = snap.docs.map(d=> Object.assign({}, d.data(), { _fbId: d.id }))
+        .sort((a,b)=> String(b.date||'').localeCompare(String(a.date||'')));
+      if(done>=TOTAL && currentTab === 'cintrage') renderCintrage();
+      else if(done>=TOTAL && currentTab === 'cintragehist') renderCintrageHist();
+      checkDone();
+    }, e=>{ console.error(e); cintrageHist = []; checkDone(); });
   });
 }
 
@@ -632,6 +644,18 @@ async function addLaserEntry(entry){
 async function updateLaserEntry(fbId, fields){
   try{ await db.collection('laserHistorique').doc(fbId).update(Object.assign({}, fields, { dateMaj: new Date().toISOString() })); return true; }
   catch(e){ console.error(e); toast('Erreur de mise à jour Firebase — vérifiez la console'); return false; }
+}
+async function addCintrageEntry(entry){
+  try{ await db.collection('cintrageHistorique').add(entry); return true; }
+  catch(e){ console.error(e); toast('Erreur d\'enregistrement Firebase — vérifiez la console (règles de la collection cintrageHistorique ?)'); return false; }
+}
+async function updateCintrageEntry(fbId, fields){
+  try{ await db.collection('cintrageHistorique').doc(fbId).update(Object.assign({}, fields, { dateMaj: new Date().toISOString() })); return true; }
+  catch(e){ console.error(e); toast('Erreur de mise à jour Firebase — vérifiez la console'); return false; }
+}
+async function deleteCintrageEntry(fbId){
+  try{ await db.collection('cintrageHistorique').doc(fbId).delete(); }
+  catch(e){ console.error(e); toast('Suppression impossible — vérifiez la console'); }
 }
 async function deleteLaserEntry(fbId){
   try{ await db.collection('laserHistorique').doc(fbId).delete(); }
@@ -788,6 +812,7 @@ function render(){
   else if(currentTab === 'embpiece') renderEmbPiece();
   else if(currentTab === 'taboutil') renderEmbOutil();
   else if(currentTab === 'cintrage') renderCintrage();
+  else if(currentTab === 'cintragehist') renderCintrageHist();
   else if(currentTab === 'aero') renderAero();
 }
 
@@ -3436,16 +3461,16 @@ function renderCintrage(){
       <div>
         <div class="eyebrow">Cintrage</div>
         <h1>Cintrage de tube</h1>
-        <div class="lede">Charge le fichier STEP, le plan PDF ou le tableau de coordonnées (Excel, CSV) d'un tube cintré : l'application relève les points d'intersection de la ligne moyenne, calcule la LRA (longueur développée) et exporte le tout dans Excel.</div>
+        <div class="lede">Charge le plan PDF ou le tableau de coordonnées (Excel, CSV) d'un tube cintré : l'application relève les points d'intersection de la ligne moyenne, calcule la LRA (longueur développée) et exporte le tout dans Excel.</div>
       </div>
     </header>
 
     <div class="modal" style="max-width:760px;margin:0 0 24px;box-shadow:none;">
       <div class="field">
-        <label>Fichier STEP, plan PDF ou tableau de coordonnées (Excel / CSV) du tube cintré</label>
-        <input type="file" id="cint-file" accept=".step,.stp,.pdf,.xlsx,.xls,.xlsm,.csv,.txt">
+        <label>Plan PDF ou tableau de coordonnées (Excel / CSV) du tube cintré</label>
+        <input type="file" id="cint-file" accept=".pdf,.xlsx,.xls,.xlsm,.csv,.txt">
         ${cintrage.fileName ? `<span class="hint" style="font-size:11px;color:var(--ink-dim);display:block;margin-top:4px;">Fichier chargé : ${escapeHtml(cintrage.fileName)}</span>` : ''}
-        <span class="hint" style="font-size:11px;color:var(--ink-dim);display:block;margin-top:4px;">STEP : solide ou surface avec ses tronçons droits (cylindres) et ses cintres (tores). PDF : plan vectoriel (SolidWorks, CATIA…) avec 3 vues et l'axe du tube en traits mixtes ; les coordonnées sont relevées par rapport à l'extrémité de départ, ou tableau de points X Y Z écrit en texte. Excel / CSV : tableau de coordonnées des points d'intersection (colonnes Point, X, Y, Z, et si possible Rayon) — le diamètre est lu dans le nom du fichier s'il contient « 8x6 » (Ø ext × Ø int), sinon à saisir.</span>
+        <span class="hint" style="font-size:11px;color:var(--ink-dim);display:block;margin-top:4px;">PDF : plan vectoriel (SolidWorks, CATIA…) avec 3 vues et l'axe du tube en traits mixtes ; les coordonnées sont relevées par rapport à l'extrémité de départ, ou tableau de points X Y Z écrit en texte. Excel / CSV : tableau de coordonnées des points d'intersection (colonnes Point, X, Y, Z, et si possible Rayon) — le diamètre est lu dans le nom du fichier s'il contient « 8x6 » (Ø ext × Ø int), sinon à saisir.</span>
       </div>
       ${cintrage.error ? `<div style="color:var(--danger);font-size:13px;margin-top:10px;">${escapeHtml(cintrage.error)}</div>` : ''}
       ${raw && raw.estimated ? `<div style="font-size:12px;color:var(--ink-dim);margin-top:10px;line-height:1.6;background:var(--panel-2,#f4f4f2);border-radius:8px;padding:10px 12px;">Tube modélisé en surfaces B-spline (sans cylindres ni tores) : la ligne moyenne a été reconstituée à partir des surfaces${raw.name ? ' du solide « ' + escapeHtml(String(raw.name).split('|').slice(-2,-1)[0] || raw.name) + ' »' : ''}. Précision attendue : environ ±0,3 mm sur les points et ±0,5° sur les angles. <b>Rayon de cintrage estimé : ${raw.radii.length ? cintrageFmt(raw.radii[0],1) : '—'} mm</b> — saisis le rayon réel de ton outil dans le champ « Rayon de cintrage imposé » pour obtenir une LRA exacte.</div>` : ''}
@@ -3551,7 +3576,14 @@ function renderCintrage(){
       </tbody>
     </table></div>
     <div style="font-size:12px;color:var(--ink-dim);margin:8px 0 12px;line-height:1.6;">Soit <b style="color:var(--ink);">${eur(dv.prixPiece)}</b> la pièce. Tube ${cintSecLabel(raw)} mm (tranche ${dv.tranche}) · LRA ${cintrageFmt(dv.LRA,1)} mm + chute → ${dv.parBarre>=1?dv.parBarre+' pièce(s) par barre':'plusieurs barres par pièce'}, ${dv.barres} barre(s) pour ${dv.qte} pièce(s). Temps total estimé : ${fmtMin(dv.tempsTotalMin)}. ${dv.prixM>0?'':'<b style="color:var(--danger);">Renseigne le prix du tube pour chiffrer la matière.</b> '}Les temps et taux par défaut sont indicatifs : à régler selon l'atelier.</div>
-    <div class="modal-actions" style="justify-content:flex-start;margin-top:0;"><button class="btn primary" id="cd-csv">Exporter le devis en CSV</button></div>`;
+    <div class="modal-actions" style="justify-content:flex-start;margin-top:0;"><button class="btn primary" id="cd-csv">Exporter le devis en CSV</button></div>
+    <h3 style="font-family:var(--display);font-size:14px;letter-spacing:.3px;margin:22px 0 10px;color:var(--ink-dim);">Enregistrer dans le suivi des cintrages</h3>
+    <div class="grid2">
+      <div class="field"><label>Temps réel mesuré pour le lot (min) — vide si pas encore cintré</label><input type="number" step="0.1" min="0" id="cih-reel"></div>
+      <div class="field"><label>Pièce / repère</label><input type="text" id="cih-piece" value="${escapeHtml(cintDevis.reference||'')}"></div>
+    </div>
+    <div class="modal-actions" style="justify-content:flex-start;margin-top:0;"><button class="btn primary" id="cih-save">Enregistrer dans le suivi</button> <button class="btn" id="cih-open">Ouvrir le suivi des cintrages</button></div>
+    ${(()=>{ const L = cintLearnedRatio(raw.OD); return L ? `<div style="font-size:12px;color:var(--ink-dim);margin-top:8px;">Apprentissage : sur ${L.n} cintrage${L.n>1?'s':''} (${escapeHtml(L.scope)}), le temps réel vaut en moyenne <b style="color:var(--ink);">×${L.ratio.toFixed(2).replace('.',',')}</b> le temps estimé → temps corrigé ≈ ${Math.round(dv.tempsTotalMin*L.ratio)} min pour ce lot (indicatif, non appliqué au prix).</div>` : `<div style="font-size:12px;color:var(--ink-dim);margin-top:8px;">${cintrageHist.length} cintrage${cintrageHist.length>1?'s':''} enregistré${cintrageHist.length>1?'s':''} — la correction apprise apparaîtra dès 3 cintrages avec un temps réel.</div>`; })()}`;
     })()}` : ''}
   `;
 
@@ -3560,6 +3592,7 @@ function renderCintrage(){
     if(!file) return;
     cintrage.fileName = file.name; cintDevis.reference = file.name.replace(/\.(xlsx|xls|xlsm|csv|txt|step|stp|pdf)$/i,'').replace(/\.(sldprt|sldasm)$/i,''); cintrage.raw = null; cintrage.base = null; cintrage.error = ''; cintrage.wire = null; cintrage.rayonImpose = null; cintrage.odImpose = null; cintrage.rayons = []; cintrage.pdf = null;
     try{
+      if(/\.(step|stp)$/i.test(file.name)) throw new Error("Le STEP n'est plus pris en charge dans l'onglet Cintrage : utilise le plan PDF ou le tableau de coordonnées (Excel / CSV).");
       if(/\.(xlsx|xls|xlsm|csv|txt)$/i.test(file.name)){
         if(typeof XLSX==='undefined') throw new Error("Lecteur Excel indisponible (connexion Internet requise pour charger la bibliothèque).");
         const wb = XLSX.read(await file.arrayBuffer(), { type:'array' }); let rawT = null, lastErr = null;
@@ -3616,6 +3649,18 @@ function renderCintrage(){
     ['cd-tdeb','tempsDebit','n'],['cd-xdeb','tauxDebit','n'],['cd-treg','reglageCintrage','n'],['cd-tcin','tempsParCintre','n'],['cd-xcin','tauxCintrage','n'],['cd-tnet','tempsNettoyage','n'],['cd-xnet','tauxNettoyage','n'],['cd-marge','marge','m']].forEach(([id,k,t])=>{
     const el = document.getElementById(id); if(!el) return;
     el.onchange = ()=>{ const v = el.value; cintDevis[k] = t==='t' ? v.trim() : t==='q' ? Math.max(1, parseInt(v)||1) : t==='p' ? ((v.trim()!==''&&parseFloat(v)>=0)?parseFloat(v):null) : t==='m' ? (parseFloat(v)||0)/100 : (parseFloat(v)||0); renderCintrage(); }; });
+  const cihSave = document.getElementById('cih-save');
+  if(cihSave) cihSave.onclick = async ()=>{
+    const dv = cintDevisCompute(m, raw), qte = dv.qte, reelRaw = parseFloat(document.getElementById('cih-reel').value), reel = reelRaw>0 ? reelRaw : null, r1 = x=>Math.round(x*100)/100;
+    const ok = await addCintrageEntry({
+      date: new Date().toISOString(), piece: document.getElementById('cih-piece').value.trim(), commande:'', client: cintDevis.client||'', fichier: cintrage.fileName||'',
+      source: /\.(xlsx|xls|xlsm|csv|txt)$/i.test(cintrage.fileName||'') ? 'tableau' : /\.pdf$/i.test(cintrage.fileName||'') ? 'pdf' : 'step',
+      section: raw.section ? raw.section.w.toFixed(1)+'x'+raw.section.h.toFixed(1) : '', odMm: raw.section ? null : (raw.OD||null), idMm: raw.ID!=null ? raw.ID : null,
+      nbCintres: m.bends.length, lraMm: r1(m.LRA), anglesDeg: m.bends.map(b=>r1(b.deg)), rayonsMm: m.bends.map(b=>r1(b.R)), droitesMm: m.straights.map(x=>r1(x.len)), rotationsDeg: m.bends.map(b=>b.B==null?null:r1(b.B)),
+      qte, tempsEstimeMin: +(dv.tempsTotalMin/qte).toFixed(3), tempsReelMin: reel ? +(reel/qte).toFixed(3) : null });
+    if(ok) toast(reel ? 'Cintrage enregistré dans le suivi' : 'Devis enregistré — temps réel à renseigner dans le suivi');
+  };
+  const cihOpen = document.getElementById('cih-open'); if(cihOpen) cihOpen.onclick = ()=> document.querySelector('[data-tab="cintragehist"]').click();
   const cdCsv = document.getElementById('cd-csv');
   if(cdCsv) cdCsv.onclick = ()=>{ const dv = cintDevisCompute(m, raw); const blob = new Blob(['﻿'+cintDevisCsv(dv, raw)], { type:'text/csv;charset=utf-8' }); const a = document.createElement('a');
     const nom = (cintDevis.reference || (cintrage.fileName||'devis').replace(/\.(step|stp|pdf)$/i,'')).replace(/[^\w\-]+/g,'_'); a.href = URL.createObjectURL(blob); a.download = `devis-cintrage-${nom}.csv`; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href), 4000); };
@@ -5461,6 +5506,85 @@ function renderLaserHist(){
   document.querySelectorAll('[data-lh-del]').forEach(b=>{
     b.onclick = async ()=>{ if(await askConfirm('Supprimer cette découpe du suivi ?')) await deleteLaserEntry(b.dataset.lhDel); };
   });
+}
+
+/* ---------------------------------------------------------
+   SUIVI DES CINTRAGES — base d'apprentissage (comme le suivi des découpes laser)
+   Chaque cintrage enregistré garde ses caractéristiques (tube, angles, rayons, longueurs droites, LRA…)
+   et les temps estimé / réel ; export CSV et JSON pour entraîner un modèle plus tard.
+--------------------------------------------------------- */
+function cintLearnedRatio(od){
+  const valid = cintrageHist.filter(h=> h.tempsEstimeMin>0 && h.tempsReelMin>0);
+  const mean = arr => arr.reduce((s,h)=>s+h.tempsReelMin/h.tempsEstimeMin,0)/arr.length;
+  const same = valid.filter(h=> od>0 && Math.abs((h.odMm||0)-od)<=0.5);
+  if(same.length>=3) return { ratio: mean(same), n: same.length, scope: `Ø ${String(od).replace('.',',')} mm` };
+  if(valid.length>=3) return { ratio: mean(valid), n: valid.length, scope: 'tous les tubes' };
+  return null;
+}
+const CINT_HIST_COLS = ['date','dateMaj','piece','commande','client','fichier','source','section','odMm','idMm','nbCintres','lraMm','anglesDeg','rayonsMm','droitesMm','rotationsDeg','qte','tempsEstimeMin','tempsReelMin'];
+function cintrageHistCsv(){
+  const esc = v => `"${String(v==null?'':(Array.isArray(v)?v.join('|'):v)).replace(/"/g,'""')}"`;
+  return [CINT_HIST_COLS.join(';')].concat(cintrageHist.map(h=>CINT_HIST_COLS.map(c=>esc(h[c])).join(';'))).join('\n');
+}
+function cintrageHistJson(){ // jeu d'apprentissage : une ligne par cintrage, étiquette = temps réel par pièce (null si pas encore mesuré)
+  return JSON.stringify(cintrageHist.map(h=>({ piece:h.piece||'', date:h.date||'', odMm:h.odMm||null, idMm:h.idMm||null, section:h.section||'', nbCintres:h.nbCintres||0, lraMm:h.lraMm||0,
+    anglesDeg:h.anglesDeg||[], rayonsMm:h.rayonsMm||[], droitesMm:h.droitesMm||[], rotationsDeg:h.rotationsDeg||[], qte:h.qte||1,
+    tempsEstimeMinParPiece:h.tempsEstimeMin||null, tempsReelMinParPiece:h.tempsReelMin||null })), null, 1);
+}
+let cintrageHistFilter = { q:'', statut:'' };
+function renderCintrageHist(){
+  const view = document.getElementById('view');
+  const q = cintrageHistFilter.q.trim().toLowerCase();
+  const rows = cintrageHist.filter(h=>{ const hasReel = h.tempsReelMin>0;
+    if(cintrageHistFilter.statut==='attente' && hasReel) return false; if(cintrageHistFilter.statut==='reel' && !hasReel) return false;
+    if(!q) return true; return [h.piece,h.fichier,h.commande,h.client,h.section].some(v=> String(v||'').toLowerCase().includes(q)); });
+  const nbReel = cintrageHist.filter(h=>h.tempsReelMin>0).length;
+  const withRatio = cintrageHist.filter(h=>h.tempsReelMin>0 && h.tempsEstimeMin>0);
+  const ratioMoy = withRatio.length ? withRatio.reduce((sum,h)=>sum+h.tempsReelMin/h.tempsEstimeMin,0)/withRatio.length : null;
+  const num = v => (v==null || v==='') ? '' : (Math.round(v*100)/100);
+  view.innerHTML = `
+    <header class="page"><div><div class="eyebrow">Cintrage</div><h1>Suivi des cintrages</h1>
+      <div class="lede">Retrouve les cintrages enregistrés depuis l'onglet Tube cintré, renseigne le temps réel une fois les pièces cintrées : ce sont ces données qui serviront à corriger les temps estimés (et à entraîner un modèle plus tard).</div></div></header>
+    <div class="grid3" style="max-width:720px;margin-bottom:16px;">
+      <div class="result-card"><div style="font-family:var(--display);font-size:22px;">${cintrageHist.length}</div><div style="font-size:12px;color:var(--ink-dim);margin-top:4px;">cintrages enregistrés</div></div>
+      <div class="result-card"><div style="font-family:var(--display);font-size:22px;">${cintrageHist.length-nbReel}</div><div style="font-size:12px;color:var(--ink-dim);margin-top:4px;">en attente du temps réel</div></div>
+      <div class="result-card"><div style="font-family:var(--display);font-size:22px;">${ratioMoy!=null ? '×'+ratioMoy.toFixed(2) : '—'}</div><div style="font-size:12px;color:var(--ink-dim);margin-top:4px;">rapport réel / estimé moyen</div></div>
+    </div>
+    <div class="grid3" style="max-width:900px;align-items:end;">
+      <div class="field"><label>Rechercher (pièce, commande, client, tube)</label><input type="text" id="ch-q" value="${escapeHtml(cintrageHistFilter.q)}"></div>
+      <div class="field"><label>Statut</label><select id="ch-statut"><option value="" ${cintrageHistFilter.statut===''?'selected':''}>Tous</option><option value="attente" ${cintrageHistFilter.statut==='attente'?'selected':''}>En attente du temps réel</option><option value="reel" ${cintrageHistFilter.statut==='reel'?'selected':''}>Temps réel renseigné</option></select></div>
+      <div class="field" style="display:flex;gap:8px;flex-wrap:wrap;"><button class="btn" id="ch-csv" ${cintrageHist.length?'':'disabled'}>Exporter en CSV</button><button class="btn" id="ch-json" ${cintrageHist.length?'':'disabled'}>Jeu d'apprentissage (JSON)</button></div>
+    </div>
+    ${rows.length ? `<div class="table-wrap"><table style="min-width:1100px;">
+      <thead><tr><th>Date</th><th>Pièce</th><th>N° commande</th><th>Tube</th><th>LRA (mm)</th><th>Cintres</th><th>Qté</th><th>Estimé (lot, min)</th><th>Réel (lot, min)</th><th>Réel/estimé</th><th>Statut</th><th></th></tr></thead><tbody>
+      ${rows.map(h=>{ const qte = h.qte>0 ? h.qte : 1, hasReel = h.tempsReelMin>0; return `<tr>
+        <td>${formatDate(h.date)}</td>
+        <td><input type="text" data-ch="${h._fbId}" data-f="piece" value="${escapeHtml(h.piece||h.fichier||'')}" style="width:160px;"></td>
+        <td><input type="text" data-ch="${h._fbId}" data-f="commande" value="${escapeHtml(h.commande||'')}" placeholder="—" style="width:110px;"></td>
+        <td>${escapeHtml(h.section||('Ø '+(h.odMm||'')))}</td><td>${num(h.lraMm)}</td><td>${h.nbCintres||0}</td>
+        <td><input type="number" min="1" data-ch="${h._fbId}" data-f="qte" value="${qte}" style="width:60px;"></td>
+        <td><input type="number" step="0.1" min="0" data-ch="${h._fbId}" data-f="estime" value="${num(h.tempsEstimeMin*qte)}" style="width:80px;"></td>
+        <td><input type="number" step="0.1" min="0" data-ch="${h._fbId}" data-f="reel" value="${hasReel ? num(h.tempsReelMin*qte) : ''}" placeholder="à saisir" style="width:80px;"></td>
+        <td>${hasReel && h.tempsEstimeMin>0 ? '×'+(h.tempsReelMin/h.tempsEstimeMin).toFixed(2) : '—'}</td>
+        <td>${hasReel ? '<span style="color:var(--accent);">Réel saisi</span>' : '<span style="color:var(--ink-dim);">En attente</span>'}</td>
+        <td class="row-actions"><button class="btn small danger" data-ch-del="${h._fbId}">Suppr.</button></td></tr>`; }).join('')}
+      </tbody></table></div>
+      <div style="font-size:12px;color:var(--ink-dim);margin-top:8px;max-width:760px;">Les temps sont affichés pour le lot ; chaque modification est enregistrée dès que tu quittes la case. Seuls les cintrages avec un temps réel servent à corriger les estimations. Le CSV et le JSON contiennent aussi les angles, rayons, longueurs droites et rotations de chaque cintre.</div>`
+    : `<div class="empty" style="padding:36px 24px;margin-top:16px;"><b>${cintrageHist.length ? 'Aucun résultat' : 'Aucun cintrage enregistré'}</b>${cintrageHist.length ? 'Modifie la recherche ou le statut.' : 'Dans l\'onglet Tube cintré, charge un tube puis clique sur « Enregistrer dans le suivi ».'}</div>`}`;
+  const qIn = document.getElementById('ch-q'); qIn.oninput = e=>{ cintrageHistFilter.q = e.target.value; const pos = e.target.selectionStart; renderCintrageHist(); const a = document.getElementById('ch-q'); a.focus(); a.setSelectionRange(pos,pos); };
+  document.getElementById('ch-statut').onchange = e=>{ cintrageHistFilter.statut = e.target.value; renderCintrageHist(); };
+  const dl = (txt, type, name)=>{ const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([txt], { type })); a.download = name; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),1000); };
+  document.getElementById('ch-csv').onclick = ()=> dl('\ufeff'+cintrageHistCsv(), 'text/csv;charset=utf-8', 'suivi-cintrages.csv');
+  document.getElementById('ch-json').onclick = ()=> dl(cintrageHistJson(), 'application/json', 'jeu-apprentissage-cintrage.json');
+  document.querySelectorAll('[data-ch]').forEach(inp=>{ inp.onchange = async e=>{
+    const id = e.target.dataset.ch, f = e.target.dataset.f, h = cintrageHist.find(x=>x._fbId===id); if(!h) return;
+    const qte = h.qte>0 ? h.qte : 1, v = e.target.value; let fields = {};
+    if(f==='piece' || f==='commande') fields[f] = v.trim();
+    else if(f==='qte') fields.qte = Math.max(1, parseInt(v)||1);
+    else if(f==='estime'){ const n = parseFloat(v); if(!(n>=0)){ renderCintrageHist(); return; } fields.tempsEstimeMin = +(n/qte).toFixed(3); }
+    else if(f==='reel'){ const n = parseFloat(v); fields.tempsReelMin = n>0 ? +(n/qte).toFixed(3) : null; }
+    if(await updateCintrageEntry(id, fields)) toast('Mis à jour'); }; });
+  document.querySelectorAll('[data-ch-del]').forEach(b=>{ b.onclick = async ()=>{ if(await askConfirm('Supprimer ce cintrage du suivi ?')) await deleteCintrageEntry(b.dataset.chDel); }; });
 }
 
 function renderScanner(){
