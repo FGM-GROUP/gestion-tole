@@ -455,7 +455,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
-   v7.9 (21/12) Cintrage : STEP retiré (PDF / Excel / CSV) ; nouvel onglet « Suivi des cintrages » (base d'apprentissage : tube, angles, rayons, droites, temps estimé / réel ; export CSV et JSON) comme pour le laser
+   v7.9 (21/12) Cintrage : STEP, PDF et Excel / CSV acceptés (titre de l'onglet sans « STEP ») ; nouvel onglet « Suivi des cintrages » (base d'apprentissage : tube, angles, rayons, droites, temps estimé / réel ; export CSV et JSON) comme pour le laser
    v7.8 (21/12) Cintrage : import d'un tableau de coordonnées (Excel .xlsx/.xls, CSV, ou PDF texte) en plus du STEP et du plan PDF ; Ø/paroi lus dans le nom du fichier (ex. « 8x6 »)
    v7.7 (18/12) facteur K automatique selon la matière, l'épaisseur et le rayon de pli (mode manuel conservé) ; listing des composants avec quantités (export CSV)
    v7.6 (18/12) composants du STEP détaillés par type (écrou, vis, rivet, rondelle, entretoise, goujon…) avec dimensions et nomenclature
@@ -3461,16 +3461,16 @@ function renderCintrage(){
       <div>
         <div class="eyebrow">Cintrage</div>
         <h1>Cintrage de tube</h1>
-        <div class="lede">Charge le plan PDF ou le tableau de coordonnées (Excel, CSV) d'un tube cintré : l'application relève les points d'intersection de la ligne moyenne, calcule la LRA (longueur développée) et exporte le tout dans Excel.</div>
+        <div class="lede">Charge le fichier STEP, le plan PDF ou le tableau de coordonnées (Excel, CSV) d'un tube cintré : l'application relève les points d'intersection de la ligne moyenne, calcule la LRA (longueur développée) et exporte le tout dans Excel.</div>
       </div>
     </header>
 
     <div class="modal" style="max-width:760px;margin:0 0 24px;box-shadow:none;">
       <div class="field">
-        <label>Plan PDF ou tableau de coordonnées (Excel / CSV) du tube cintré</label>
-        <input type="file" id="cint-file" accept=".pdf,.xlsx,.xls,.xlsm,.csv,.txt">
+        <label>Fichier STEP, plan PDF ou tableau de coordonnées (Excel / CSV) du tube cintré</label>
+        <input type="file" id="cint-file" accept=".step,.stp,.pdf,.xlsx,.xls,.xlsm,.csv,.txt">
         ${cintrage.fileName ? `<span class="hint" style="font-size:11px;color:var(--ink-dim);display:block;margin-top:4px;">Fichier chargé : ${escapeHtml(cintrage.fileName)}</span>` : ''}
-        <span class="hint" style="font-size:11px;color:var(--ink-dim);display:block;margin-top:4px;">PDF : plan vectoriel (SolidWorks, CATIA…) avec 3 vues et l'axe du tube en traits mixtes ; les coordonnées sont relevées par rapport à l'extrémité de départ, ou tableau de points X Y Z écrit en texte. Excel / CSV : tableau de coordonnées des points d'intersection (colonnes Point, X, Y, Z, et si possible Rayon) — le diamètre est lu dans le nom du fichier s'il contient « 8x6 » (Ø ext × Ø int), sinon à saisir.</span>
+        <span class="hint" style="font-size:11px;color:var(--ink-dim);display:block;margin-top:4px;">STEP : solide ou surface avec ses tronçons droits (cylindres) et ses cintres (tores), ou axe du tube. PDF : plan vectoriel (SolidWorks, CATIA…) avec 3 vues et l'axe du tube en traits mixtes ; les coordonnées sont relevées par rapport à l'extrémité de départ, ou tableau de points X Y Z écrit en texte. Excel / CSV : tableau de coordonnées des points d'intersection (colonnes Point, X, Y, Z, et si possible Rayon) — le diamètre est lu dans le nom du fichier s'il contient « 8x6 » (Ø ext × Ø int), sinon à saisir.</span>
       </div>
       ${cintrage.error ? `<div style="color:var(--danger);font-size:13px;margin-top:10px;">${escapeHtml(cintrage.error)}</div>` : ''}
       ${raw && raw.estimated ? `<div style="font-size:12px;color:var(--ink-dim);margin-top:10px;line-height:1.6;background:var(--panel-2,#f4f4f2);border-radius:8px;padding:10px 12px;">Tube modélisé en surfaces B-spline (sans cylindres ni tores) : la ligne moyenne a été reconstituée à partir des surfaces${raw.name ? ' du solide « ' + escapeHtml(String(raw.name).split('|').slice(-2,-1)[0] || raw.name) + ' »' : ''}. Précision attendue : environ ±0,3 mm sur les points et ±0,5° sur les angles. <b>Rayon de cintrage estimé : ${raw.radii.length ? cintrageFmt(raw.radii[0],1) : '—'} mm</b> — saisis le rayon réel de ton outil dans le champ « Rayon de cintrage imposé » pour obtenir une LRA exacte.</div>` : ''}
@@ -3592,7 +3592,6 @@ function renderCintrage(){
     if(!file) return;
     cintrage.fileName = file.name; cintDevis.reference = file.name.replace(/\.(xlsx|xls|xlsm|csv|txt|step|stp|pdf)$/i,'').replace(/\.(sldprt|sldasm)$/i,''); cintrage.raw = null; cintrage.base = null; cintrage.error = ''; cintrage.wire = null; cintrage.rayonImpose = null; cintrage.odImpose = null; cintrage.rayons = []; cintrage.pdf = null;
     try{
-      if(/\.(step|stp)$/i.test(file.name)) throw new Error("Le STEP n'est plus pris en charge dans l'onglet Cintrage : utilise le plan PDF ou le tableau de coordonnées (Excel / CSV).");
       if(/\.(xlsx|xls|xlsm|csv|txt)$/i.test(file.name)){
         if(typeof XLSX==='undefined') throw new Error("Lecteur Excel indisponible (connexion Internet requise pour charger la bibliothèque).");
         const wb = XLSX.read(await file.arrayBuffer(), { type:'array' }); let rawT = null, lastErr = null;
