@@ -352,12 +352,17 @@
       <button class="nav-btn" data-tab="cintragehist"><span class="num">09b</span> Suivi des cintrages</button>
     </div>
     <div class="nav-group">
+      <div class="nav-group-title">Usinage</div>
+      <button class="nav-btn" data-tab="fraisage"><span class="num">10</span> Fraisage</button>
+      <button class="nav-btn" data-tab="tournage"><span class="num">11</span> Tournage</button>
+    </div>
+    <div class="nav-group">
       <div class="nav-group-title">Aéronautique</div>
-      <button class="nav-btn" data-tab="aero"><span class="num">10</span> Tôlerie aéronautique</button>
+      <button class="nav-btn" data-tab="aero"><span class="num">12</span> Tôlerie aéronautique</button>
     </div>
     <div class="nav-group">
       <div class="nav-group-title">Réglages</div>
-      <button class="nav-btn" data-tab="parametres"><span class="num">10</span> Paramètres</button>
+      <button class="nav-btn" data-tab="parametres"><span class="num">13</span> Paramètres</button>
     </div>
   </nav>
   <div class="sidebar-foot" id="sidebar-foot"><span class="dot"></span>Connexion…</div>
@@ -455,6 +460,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
+   v8.2 (21/12) nouveau répertoire Usinage : onglets Fraisage et Tournage, lecture du STEP et du plan PDF, gamme de fabrication chiffrée (temps, taux, matière, marge, export CSV)
    v8.1 (21/12) Cintrage : proposition corrigée d'après le suivi (temps corrigé + prix recalculé, et prix d'après les prix réels), comme pour le laser
    v8.0 (21/12) Suivi des cintrages : enregistrement du prix (estimé du devis + prix réel / vendu) en plus du temps ; colonnes ajoutées au tableau, CSV et JSON
    v7.9 (21/12) Cintrage : STEP, PDF et Excel / CSV acceptés (titre de l'onglet sans « STEP ») ; nouvel onglet « Suivi des cintrages » (base d'apprentissage : tube, angles, rayons, droites, temps estimé / réel ; export CSV et JSON) comme pour le laser
@@ -487,7 +493,7 @@ let currentTab = 'inventaire';
    v5.2 (19/11) STEP : nombre de plis calculé (plis distincts, pièces cumulées) et affiché dans les résultats
    v5.1 (19/11) STEP à plusieurs pièces (sélection ou somme), épaisseur lue sur la face opposée, K par défaut 0,35 validé sur un plan CATIA
    v5.0 (19/11) Nouvel onglet Cintrage « Tube cintré (STEP) » (viewer 3D, points d'intersection, LRA, export Excel) ; Découpe laser : lecture STEP de tôle pliée avec calcul du développé (facteur K) */
-const APP_VERSION = '8.1';
+const APP_VERSION = '8.2';
 const APP_VERSION_DATE = '21/12/2026';
 
 /* ---------------------------------------------------------
@@ -815,6 +821,8 @@ function render(){
   else if(currentTab === 'taboutil') renderEmbOutil();
   else if(currentTab === 'cintrage') renderCintrage();
   else if(currentTab === 'cintragehist') renderCintrageHist();
+  else if(currentTab === 'fraisage') renderFraisage();
+  else if(currentTab === 'tournage') renderTournage();
   else if(currentTab === 'aero') renderAero();
 }
 
@@ -3169,6 +3177,225 @@ function aeroExport(){
 /* ---- interface ---- */
 function aeroEur(x){ return (Math.round((x||0)*100)/100).toLocaleString('fr-FR',{minimumFractionDigits:2,maximumFractionDigits:2})+' €'; }
 function aeroHm(min){ const t = Math.round((min||0)*60); return Math.floor(t/3600)+':'+String(Math.floor(t%3600/60)).padStart(2,'0')+':'+String(t%60).padStart(2,'0'); }
+/* =========================================================
+   USINAGE — FRAISAGE et TOURNAGE : lecture STEP / plan PDF et gamme de fabrication chiffrée
+   (valeurs par défaut indicatives, tout est modifiable dans les tableaux)
+========================================================= */
+const USI_TAPS = { 2:1.6, 2.5:2.05, 3:2.5, 4:3.3, 5:4.2, 6:5, 8:6.8, 10:8.5, 12:10.2 }; // Ø d'avant-trou des filetages M courants
+const USI_MRR = { Acier:25, Alu:90, Inox:12 };          // débit copeaux d'ébauche (cm³/min)
+const USI_FIN = { Acier:15, Alu:30, Inox:10 };          // vitesse de finition (cm²/min)
+const usiState = { fraisage:null, tournage:null };
+function usiFresh(kind){
+  const d = settings.defaultMatiere && !/outil/i.test(settings.defaultMatiere) ? settings.defaultMatiere : 'Acier';
+  return { kind, file:'', stepName:'', pdfName:'', a:null, pdf:null, ops:null, edited:false,
+    P:{ ref:'', matiere:d, qte:1, surep:2, tauxEnlev:40, mrr:null, vfin:null, posages:2, nbTaraud:null, margePct:25, prixKg:null, tauxScie:45, tauxMachine: kind==='tournage'?65:75, tauxFinition: kind==='tournage'?65:75, tauxControle:50 } };
+}
+function usiMatKey(n){ const m = String(n||'').toLowerCase(); return /alu/.test(m)?'Alu':/inox/.test(m)?'Inox':'Acier'; }
+const usiF1 = x=> String(Math.round(x*10)/10).replace('.',',');
+
+/* --- lecture STEP : solide principal, cylindres (pleins / alésages), axe de révolution --- */
+function stepUsinageAnalyse(text){
+  const E = stepParseEntities(text), clean = s=>s.replace(/'[^']*'/g,''), refs = s=>(clean(s).match(/#\d+/g)||[]).map(x=>x.slice(1));
+  const nums = s=>(clean(s).replace(/#\d+/g,'').match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g)||[]).map(parseFloat);
+  const point = id=>{ const e=E[id]; if(!e) return null; const n=nums(e.args); return n.length>=3?n.slice(0,3):null; };
+  const place = id=>{ const e=E[id]; if(!e||e.type!=='AXIS2_PLACEMENT_3D') return null; const r=refs(e.args), loc=point(r[0]), z=r[1]?point(r[1]):null; return (loc&&z)?{ loc, z:v3.unit(z) }:null; };
+  let best = null;
+  Object.values(E).forEach(sol=>{
+    if(sol.type!=='MANIFOLD_SOLID_BREP') return;
+    const shell = E[refs(sol.args)[0]]; if(!shell) return;
+    const o = { cyls:[], planes:0, cones:0, tori:0, spheres:0, other:0, pts:[] };
+    refs(shell.args).forEach(fid=>{
+      const f=E[fid]; if(!f||f.type!=='ADVANCED_FACE') return; const r=refs(f.args), surf=E[r[r.length-1]]; if(!surf) return;
+      const same = /\.T\.\s*$/.test(f.args.trim()), pl = place(refs(surf.args)[0]), n = nums(surf.args), fp = []; let full = false;
+      r.slice(0,-1).forEach(bid=>{ const b=E[bid]; if(!b) return; const lp=E[refs(b.args)[0]]; if(!lp) return; refs(lp.args).forEach(oid=>{ const oe=E[oid]; if(!oe) return; const ed=E[refs(oe.args)[0]]; if(!ed) return; { const vv = refs(ed.args).slice(0,2); if(vv.length===2 && vv[0]===vv[1]) full = true; vv.forEach(vid=>{ const v=E[vid]; if(v&&v.type==='VERTEX_POINT'){ const p=point(refs(v.args)[0]); if(p){ fp.push(p); o.pts.push(p); } } }); } }); });
+      if(surf.type==='PLANE') o.planes++;
+      else if(surf.type==='CYLINDRICAL_SURFACE'&&pl){ const r = n[n.length-1]; o.cyls.push({ a:pl.z, P:pl.loc, r, hole:!same, pts:fp });
+        if(full && same){ const ax = pl.z, u = Math.abs(ax[0])<0.9 ? v3.unit(v3.cross(ax,[1,0,0])) : v3.unit(v3.cross(ax,[0,1,0])), w = v3.cross(ax,u), ends = [Math.min(...fp.map(p=>v3.dot(p,ax))), Math.max(...fp.map(p=>v3.dot(p,ax)))]; const c0 = v3.sub(pl.loc, v3.mul(ax, v3.dot(pl.loc,ax)));
+          ends.forEach(e=>{ const base = v3.add(c0, v3.mul(ax,e)); [u,w].forEach(d=>{ o.pts.push(v3.add(base, v3.mul(d,r)), v3.sub(base, v3.mul(d,r))); }); }); } }
+      else if(surf.type==='CONICAL_SURFACE') o.cones++; else if(surf.type==='TOROIDAL_SURFACE') o.tori++; else if(surf.type==='SPHERICAL_SURFACE') o.spheres++; else o.other++;
+    });
+    if(!o.pts.length) return;
+    const mn=[1,1,1].map((_,i)=>Math.min(...o.pts.map(p=>p[i]))), mx=[1,1,1].map((_,i)=>Math.max(...o.pts.map(p=>p[i])));
+    o.bbox = mx.map((v,i)=>v-mn[i]); o.diag = Math.hypot(...o.bbox);
+    if(!best || o.diag>best.diag) best = o;
+  });
+  if(!best) throw new Error('Aucun solide trouvé dans ce STEP.');
+  const o = best, A = { dims:[...o.bbox].sort((a,b)=>b-a), planes:o.planes, cones:o.cones, tori:o.tori, spheres:o.spheres, nCyl:o.cyls.length };
+  // axe de révolution : direction portant le plus de cylindres
+  const groups = []; o.cyls.forEach(c=>{ let g = groups.find(g=>Math.abs(v3.dot(g.a,c.a))>0.9999); if(!g){ g={ a:c.a, list:[] }; groups.push(g); } g.list.push(c); });
+  groups.sort((x,y)=>y.list.length-x.list.length);
+  const holesKey = {}; // alésages / perçages : regroupés par axe + position + rayon
+  o.cyls.filter(c=>c.hole).forEach(c=>{
+    const a = c.a, off = v3.sub(c.P, [0,0,0]), perp = v3.sub(off, v3.mul(a, v3.dot(off,a))), sg = (a[0]<-1e-6||(Math.abs(a[0])<1e-6&&(a[1]<-1e-6||(Math.abs(a[1])<1e-6&&a[2]<0))))?-1:1;
+    const ax = c.pts.map(p=>v3.dot(p,a)); const key = [a.map(x=>Math.round(x*sg*100)/100).join(','), perp.map(x=>Math.round(x)).join(','), Math.round(c.r*100)].join('|');
+    const h = holesKey[key] || (holesKey[key] = { r:c.r, a, lo:Infinity, hi:-Infinity }); h.lo = Math.min(h.lo, ...ax); h.hi = Math.max(h.hi, ...ax);
+  });
+  A.holes = Object.values(holesKey).map(h=>({ r:h.r, d:2*h.r, len:h.hi-h.lo, a:h.a }));
+  A.holes.forEach(h=>{ const tap = Object.keys(USI_TAPS).find(k=>Math.abs(USI_TAPS[k]-h.d)<0.06); h.tap = tap ? parseFloat(tap) : null; });
+  // révolution
+  if(groups.length){ const G = groups[0], ax = G.a, P0 = G.list[0].P;
+    const along = p=>v3.dot(v3.sub(p,P0),ax), radial = p=>{ const w=v3.sub(p,P0); return v3.len(v3.sub(w,v3.mul(ax,v3.dot(w,ax)))); };
+    const coax = G.list.filter(c=>{ const w=v3.sub(c.P,P0); return v3.len(v3.sub(w,v3.mul(ax,v3.dot(w,ax))))<0.05; });
+    const ap = o.pts.map(along); A.axis = ax; A.L = Math.max(...ap)-Math.min(...ap);
+    const out = coax.filter(c=>!c.hole), inn = coax.filter(c=>c.hole);
+    const seg = c=>{ const a = c.pts.map(along); return { r:c.r, lo:Math.min(...a), hi:Math.max(...a), len:Math.max(...a)-Math.min(...a) }; };
+    const outS = []; out.forEach(c=>{ const s = seg(c); const k = outS.find(t=>Math.abs(t.r-s.r)<0.01&&Math.abs(t.lo-s.lo)<0.05); if(k){ k.hi=Math.max(k.hi,s.hi); k.len=k.hi-k.lo; } else outS.push(s); });
+    const inS = []; inn.forEach(c=>{ const s = seg(c); const k = inS.find(t=>Math.abs(t.r-s.r)<0.01&&Math.abs(t.lo-s.lo)<0.05); if(k){ k.hi=Math.max(k.hi,s.hi); k.len=k.hi-k.lo; } else inS.push(s); });
+    A.turn = { out:outS.sort((a,b)=>a.lo-b.lo), bores:inS.sort((a,b)=>a.lo-b.lo), Dmax:2*Math.max(...o.pts.map(radial)), L:A.L,
+      radialHoles: A.holes.filter(h=>Math.abs(v3.dot(h.a,ax))<0.02), share: (out.length+inn.length)/Math.max(1,o.cyls.length) };
+    A.turn.Vfini = outS.reduce((s,t)=>s+Math.PI*t.r*t.r*t.len,0) - inS.reduce((s,t)=>s+Math.PI*t.r*t.r*t.len,0);
+    A.turn.Sfin = outS.concat(inS).reduce((s,t)=>s+2*Math.PI*t.r*t.len,0);
+    A.turn.isTurned = A.turn.share>=0.5 && outS.length>=1 && A.turn.Dmax>0 && A.turn.Dmax<=2.2*Math.max(...outS.map(t=>t.r))*1.0+1e-6;
+  }
+  return A;
+}
+
+/* --- lecture du plan PDF (texte) : matière, filetages, Ø, tolérances, Ra --- */
+function usiPdfRead(lines){
+  const txt = lines.join('\n'), res = { lignes: lines.length };
+  if(/alu|2017|2024|5083|6061|7075|AU4G|AW-?\d/i.test(txt)) res.matiere = 'Alu'; else if(/inox|\b30[34]L?\b|\b316L?\b|1\.43\d\d|1\.44\d\d|Z2CN|X\d?CrNi/i.test(txt)) res.matiere = 'Inox'; else if(/S235|S355|E24|XC\s?\d+|C45|42\s?CD|acier|steel/i.test(txt)) res.matiere = 'Acier';
+  const th = {}; let mult = 0;
+  const re = /(?:(\d+)\s*[x×]\s*)?\bM\s?(\d{1,2})(?:\s?[x×]\s?(\d(?:[.,]\d+)?))?/g; let m;
+  while((m = re.exec(txt))){ const d = parseInt(m[2]); if(!(d>=2&&d<=30)) continue; const k = 'M'+d+(m[3]?'x'+m[3].replace(',','.'):''); th[k] = (th[k]||0) + (m[1]?parseInt(m[1]):1); mult += (m[1]?parseInt(m[1]):1); }
+  res.filetages = th; res.nbFiletages = mult;
+  const ds = []; const rd = /[Ø⌀∅]\s*(\d+(?:[.,]\d+)?)/g; while((m = rd.exec(txt))) ds.push(parseFloat(m[1].replace(',','.')));
+  res.diametres = [...new Set(ds)].sort((a,b)=>b-a).slice(0,12);
+  res.tolerances = (txt.match(/[±]\s*\d|\b[Hh]\d{1,2}\b|\bIT\d{1,2}\b/g)||[]).length;
+  const ra = []; const rr = /\bRa\s*(\d+(?:[.,]\d+)?)/gi; while((m = rr.exec(txt))) ra.push(parseFloat(m[1].replace(',','.')));
+  res.ra = ra.length ? Math.min(...ra) : null;
+  return res;
+}
+
+/* --- gamme : opérations pré-remplies d'après l'analyse (réglage, temps par pièce, taux) --- */
+function usiBuildOps(U){
+  const P = U.P, a = U.a, mk = usiMatKey(P.matiere), ops = [], t1 = x=>Math.round(x*100)/100;
+  const mrr = P.mrr || USI_MRR[mk], vfin = P.vfin || USI_FIN[mk]; const nT = P.nbTaraud!=null ? P.nbTaraud : (a? a.holes.filter(h=>h.tap && !(a.turn&&a.turn.bores.some(b=>Math.abs(b.r-h.r)<0.01))).length : 0);
+  if(U.kind==='tournage' && a && !(a.turn && a.turn.isTurned)){ ops.push({ op:'Cette pièce ne semble pas tournée (pas d\'axe de révolution) : voir l\'onglet Fraisage, ou saisir les opérations à la main', poste:'', regl:0, tps:0, taux:P.tauxMachine }); U.brut = null; }
+  else if(U.kind==='tournage' && a && a.turn){
+    const T = a.turn, Dbrut = T.Dmax + 2*P.surep, Lbrut = T.L + 2*P.surep, Vbrut = Math.PI*(Dbrut/2)**2*Lbrut, Venl = Math.max(0, Vbrut - T.Vfini)/1000;
+    ops.push({ op:`Sciage barre Ø${usiF1(Dbrut)} × ${usiF1(Lbrut)}`, poste:'Scie', regl:5, tps:t1(0.5+Dbrut/60), taux:P.tauxScie });
+    ops.push({ op:'Tournage — posage 1 : ébauche', poste:'Tour', regl:20, tps:t1(Math.max(0.5,Venl*0.6/mrr)), taux:P.tauxMachine });
+    ops.push({ op:'Tournage — finition (profil extérieur / intérieur)', poste:'Tour', regl:0, tps:t1(Math.max(0.5,(T.Sfin/100)/vfin)), taux:P.tauxFinition });
+    if(T.bores.length) ops.push({ op:`Perçage / alésage axial (${T.bores.length} diamètre${T.bores.length>1?'s':''})`, poste:'Tour', regl:0, tps:t1(1+T.bores.reduce((s,b)=>s+b.len,0)/30), taux:P.tauxMachine });
+    if(P.posages>1) ops.push({ op:'Tournage — reprise (posage 2) : face arrière', poste:'Tour', regl:10, tps:t1(1.5), taux:P.tauxMachine });
+    if(T.radialHoles.length) ops.push({ op:`Perçages radiaux (${T.radialHoles.length})`, poste:'Perceuse / centre', regl:5, tps:t1(T.radialHoles.length*0.8), taux:P.tauxMachine });
+    if(nT>0) ops.push({ op:`Taraudage (${nT})`, poste:'Taraudage', regl:0, tps:t1(nT*0.5), taux:P.tauxMachine });
+    U.brut = { vol:Vbrut/1000, txt:`Ø${usiF1(Dbrut)} × ${usiF1(Lbrut)} mm`, enl:Venl };
+  } else if(a){
+    const d = a.dims, B = d.map(x=>x+2*P.surep), Vbrut = B[0]*B[1]*B[2], Venl = Vbrut*(P.tauxEnlev/100)/1000, S = 2*(d[0]*d[1]+d[1]*d[2]+d[0]*d[2]);
+    const holes = a.holes.filter(h=>!h.tap), nH = holes.length;
+    ops.push({ op:`Débit brut ${usiF1(B[0])} × ${usiF1(B[1])} × ${usiF1(B[2])}`, poste:'Scie', regl:5, tps:t1(0.5+B[0]/200), taux:P.tauxScie });
+    ops.push({ op:'Fraisage — posage 1 : ébauche (faces, contour, poches)', poste:'Centre d\'usinage', regl:20, tps:t1(Math.max(0.5,Venl*0.7/mrr)), taux:P.tauxMachine });
+    ops.push({ op:'Fraisage — finition', poste:'Centre d\'usinage', regl:0, tps:t1(Math.max(0.5,(S/100)/vfin)), taux:P.tauxFinition });
+    if(nH) ops.push({ op:`Perçages / alésages (${nH})`, poste:'Centre d\'usinage', regl:0, tps:t1(holes.reduce((s,h)=>s+0.4+h.len/50,0)), taux:P.tauxMachine });
+    if(nT>0) ops.push({ op:`Taraudage (${nT})`, poste:'Centre d\'usinage', regl:0, tps:t1(nT*0.5), taux:P.tauxMachine });
+    if(P.posages>1) ops.push({ op:`Fraisage — posage${P.posages>2?'s':''} 2${P.posages>2?' à '+P.posages:''} : reprise`, poste:'Centre d\'usinage', regl:15*(P.posages-1), tps:t1(Math.max(1,Venl*0.15/mrr)*(P.posages-1)), taux:P.tauxMachine });
+    U.brut = { vol:Vbrut/1000, txt:`${usiF1(B[0])} × ${usiF1(B[1])} × ${usiF1(B[2])} mm`, enl:Venl };
+  } else { ops.push({ op:'Charger un STEP pour pré-remplir la gamme (ou ajouter des lignes à la main)', poste:'', regl:0, tps:0, taux:P.tauxMachine }); U.brut = null; }
+  if(a){ ops.push({ op:'Ébavurage', poste:'Établi', regl:0, tps:t1(1.5), taux:P.tauxControle }); ops.push({ op:'Contrôle dimensionnel', poste:'Métrologie', regl:0, tps:t1(2+(U.pdf&&U.pdf.tolerances>6?2:0)), taux:P.tauxControle }); }
+  return ops;
+}
+function usiCompute(U){
+  const P = U.P, qte = Math.max(1,P.qte||1), ops = U.ops||[], mat = getMatiere(P.matiere), prixKg = P.prixKg!=null ? P.prixKg : mat.prixKg;
+  const lignes = ops.map(o=>({ ...o, total:((o.regl||0)+(o.tps||0)*qte)/60*(o.taux||0) }));
+  const masseBrut = U.brut ? U.brut.vol*mat.densite/1000 : 0, matEur = masseBrut*prixKg*qte;
+  const mo = lignes.reduce((s,l)=>s+l.total,0), tpsTot = ops.reduce((s,o)=>s+(o.regl||0)+(o.tps||0)*qte,0), sous = mo+matEur, marge = sous*(P.margePct||0)/100, total = sous+marge;
+  return { qte, lignes, masseBrut, matEur, prixKg, mo, tpsTot, sous, marge, total, piece: total/qte };
+}
+
+function renderUsinage(kind){
+  const view = document.getElementById('view'), U = usiState[kind] || (usiState[kind] = usiFresh(kind)), P = U.P;
+  if(!U.ops) U.ops = usiBuildOps(U);
+  const eur = n=>n.toFixed(2).replace('.',',')+' €', C = usiCompute(U), a = U.a, T = a&&a.turn, titre = kind==='tournage'?'Tournage':'Fraisage';
+  const mats = getMatieres().filter(m=>!m.outillage);
+  const nbT = P.nbTaraud!=null ? P.nbTaraud : (a ? a.holes.filter(h=>h.tap && !(kind==='tournage'&&T&&T.bores.some(b=>Math.abs(b.r-h.r)<0.01))).length : 0);
+  const holesSum = a ? Object.values(a.holes.filter(h=>!(kind==='tournage'&&T&&T.bores.some(b=>Math.abs(b.r-h.r)<0.01))).reduce((o,h)=>{ const k = (h.tap?'M'+h.tap+' (taraudage probable)':'Ø'+usiF1(h.d)); o[k] = (o[k]||{ k, n:0, len:h.len }); o[k].n++; return o; },{})).map(x=>`${x.n} × ${x.k}`).join(' · ') : '';
+  view.innerHTML = `
+    <header class="page"><div><div class="eyebrow">Usinage</div><h1>${titre}</h1>
+      <div class="lede">Charge le STEP de la pièce et/ou son plan PDF : l'app relève les dimensions, les perçages${kind==='tournage'?', les diamètres et les alésages':''} et propose une gamme de fabrication chiffrée. Les temps et les taux sont des valeurs de départ à ajuster selon ton atelier.</div></div></header>
+    <div class="field" style="max-width:620px;"><label>Fichier STEP et/ou plan PDF de la pièce (tu peux choisir les deux en même temps)</label>
+      <input type="file" id="usi-file" accept=".step,.stp,.pdf" multiple>
+      <span class="hint" style="font-size:11px;color:var(--ink-dim);display:block;margin-top:4px;">STEP : dimensions, perçages, alésages, révolution. PDF : matière, filetages (M6…), Ø, tolérances et rugosités lus dans le texte du plan (un plan dessiné en vectoriel sans texte ne sera pas lu).</span></div>
+    ${a || U.pdf ? `<div class="grid2" style="margin-top:14px;">
+      ${a ? `<div class="result-card"><div style="font-weight:600;margin-bottom:6px;">STEP${U.stepName?' — '+escapeHtml(U.stepName):''}</div>
+        <div style="font-size:13px;line-height:1.7;">Encombrement : <b>${kind==='tournage' && T && T.isTurned ? 'Ø '+usiF1(T.Dmax)+' × '+usiF1(T.L) : a.dims.map(usiF1).join(' × ')} mm</b>
+          ${kind==='tournage' ? (T && T.isTurned ? `<br>Pièce de révolution : Ø max <b>${usiF1(T.Dmax)}</b> × L <b>${usiF1(T.L)} mm</b> · ${T.out.length} tronçon${T.out.length>1?'s':''} extérieur${T.out.length>1?'s':''} (Ø ${[...new Set(T.out.map(t=>usiF1(2*t.r)))].join(' / ')})${T.bores.length?` · ${T.bores.length} alésage${T.bores.length>1?'s':''} (Ø ${[...new Set(T.bores.map(t=>usiF1(2*t.r)))].join(' / ')})`:''}${T.radialHoles.length?` · ${T.radialHoles.length} perçage${T.radialHoles.length>1?'s':''} radial${T.radialHoles.length>1?'aux':''}`:''}` : `<br><span style="color:var(--danger);">Cette pièce ne ressemble pas à une pièce tournée : vérifie l'onglet Fraisage.</span>`) : ''}
+          ${holesSum ? `<br>Perçages / alésages : ${holesSum}` : '<br>Aucun perçage trouvé'}
+          <br><span style="color:var(--ink-dim);">${a.planes} faces planes · ${a.nCyl} cylindriques · ${a.cones} coniques · ${a.tori} toriques</span></div></div>` : ''}
+      ${U.pdf ? `<div class="result-card"><div style="font-weight:600;margin-bottom:6px;">Plan PDF${U.pdfName?' — '+escapeHtml(U.pdfName):''}</div>
+        <div style="font-size:13px;line-height:1.7;">${U.pdf.lignes ? `Matière : <b>${U.pdf.matiere||'non reconnue'}</b>
+          <br>Filetages : ${U.pdf.nbFiletages ? Object.keys(U.pdf.filetages).map(k=>`<b>${U.pdf.filetages[k]} × ${k}</b>`).join(' · ') : 'aucun lu'}
+          <br>Diamètres cotés : ${U.pdf.diametres.length ? U.pdf.diametres.map(usiF1).join(' ; ') : 'aucun lu'}
+          <br>Tolérances : ${U.pdf.tolerances} · rugosité mini : ${U.pdf.ra!=null ? 'Ra '+usiF1(U.pdf.ra) : 'non lue'}` : '<span style="color:var(--danger);">Aucun texte lisible dans ce PDF (plan vectoriel sans texte).</span>'}</div></div>` : ''}
+    </div>` : ''}
+    <h3 style="font-family:var(--display);font-size:14px;letter-spacing:.3px;margin:22px 0 10px;color:var(--ink-dim);">Paramètres</h3>
+    <div class="grid3">
+      <div class="field"><label>Référence pièce</label><input type="text" id="usi-ref" value="${escapeHtml(P.ref)}"></div>
+      <div class="field"><label>Matière</label><select id="usi-mat">${mats.map(m=>`<option${m.nom===P.matiere?' selected':''}>${escapeHtml(m.nom)}</option>`).join('')}</select></div>
+      <div class="field"><label>Quantité</label><input type="number" min="1" id="usi-qte" value="${P.qte}"></div>
+      <div class="field"><label>Surépaisseur du brut (mm / côté)</label><input type="number" min="0" step="0.5" id="usi-surep" value="${P.surep}"></div>
+      <div class="field"><label>Prix matière (€/kg)</label><input type="number" min="0" step="0.1" id="usi-prixkg" value="${C.prixKg}"></div>
+      <div class="field"><label>Nombre de taraudages</label><input type="number" min="0" id="usi-taraud" value="${nbT}"></div>
+      <div class="field"><label>Nombre de posages</label><input type="number" min="1" id="usi-posages" value="${P.posages}"></div>
+      ${kind==='fraisage' ? `<div class="field"><label>Volume enlevé estimé (% du brut)</label><input type="number" min="0" max="95" id="usi-enlev" value="${P.tauxEnlev}"></div>` : ''}
+      <div class="field"><label>Débit d'ébauche (cm³/min)</label><input type="number" min="1" id="usi-mrr" value="${P.mrr||USI_MRR[usiMatKey(P.matiere)]}"></div>
+      <div class="field"><label>Marge (%)</label><input type="number" min="0" id="usi-marge" value="${P.margePct}"></div>
+    </div>
+    <h3 style="font-family:var(--display);font-size:14px;letter-spacing:.3px;margin:22px 0 10px;color:var(--ink-dim);">Gamme de fabrication — ${titre.toLowerCase()}</h3>
+    <div class="table-wrap"><table style="min-width:860px;"><thead><tr><th>N°</th><th>Opération</th><th>Poste</th><th>Réglage (min)</th><th>Temps / pièce (min)</th><th>Taux (€/h)</th><th>Total lot (€)</th><th></th></tr></thead><tbody>
+      ${C.lignes.map((l,i)=>`<tr><td>${(i+1)*10}</td>
+        <td><input type="text" data-o="${i}" data-f="op" value="${escapeHtml(l.op)}" style="width:100%;min-width:260px;"></td>
+        <td><input type="text" data-o="${i}" data-f="poste" value="${escapeHtml(l.poste)}" style="width:130px;"></td>
+        <td><input type="number" min="0" step="0.5" data-o="${i}" data-f="regl" value="${l.regl}" style="width:80px;"></td>
+        <td><input type="number" min="0" step="0.1" data-o="${i}" data-f="tps" value="${l.tps}" style="width:80px;"></td>
+        <td><input type="number" min="0" step="1" data-o="${i}" data-f="taux" value="${l.taux}" style="width:70px;"></td>
+        <td>${eur(l.total)}</td><td class="row-actions"><button class="btn small danger" data-od="${i}">Suppr.</button></td></tr>`).join('')}
+      <tr><td></td><td colspan="7"><button class="btn small" id="usi-add">+ Ajouter une opération</button> <button class="btn small" id="usi-reset">Recalculer la gamme depuis le fichier</button></td></tr>
+    </tbody></table></div>
+    <div class="table-wrap" style="margin-top:14px;max-width:560px;"><table><thead><tr><th>Récapitulatif (lot de ${C.qte})</th><th>Montant</th></tr></thead><tbody>
+      <tr><td>Matière${U.brut?' — brut '+U.brut.txt+' ('+C.masseBrut.toFixed(2).replace('.',',')+' kg × '+C.qte+')':''}</td><td>${eur(C.matEur)}</td></tr>
+      <tr><td>Main-d'œuvre / machine (${Math.round(C.tpsTot)} min au total)</td><td>${eur(C.mo)}</td></tr>
+      <tr><td>Marge ${P.margePct} %</td><td>${eur(C.marge)}</td></tr>
+      <tr style="font-weight:600;"><td>Total HT</td><td>${eur(C.total)}</td></tr></tbody></table></div>
+    <div style="font-size:12px;color:var(--ink-dim);margin:8px 0 12px;">Soit <b style="color:var(--ink);">${eur(C.piece)}</b> la pièce. Estimation indicative${U.brut?` : volume à enlever ≈ ${Math.round(U.brut.enl)} cm³`:''}.</div>
+    <div class="modal-actions" style="justify-content:flex-start;margin-top:0;"><button class="btn primary" id="usi-csv">Exporter la gamme en CSV</button></div>`;
+  const rebuild = ()=>{ U.ops = usiBuildOps(U); U.edited = false; renderUsinage(kind); };
+  const num = (id,f,fn)=>{ const el = document.getElementById(id); if(el) el.onchange = ()=>{ f(el); if(fn) fn(); };};
+  document.getElementById('usi-ref').onchange = e=>{ P.ref = e.target.value; };
+  document.getElementById('usi-mat').onchange = e=>{ P.matiere = e.target.value; P.prixKg = null; P.mrr = null; P.vfin = null; rebuild(); };
+  num('usi-qte', el=>{ P.qte = Math.max(1,parseInt(el.value)||1); }, ()=>renderUsinage(kind));
+  num('usi-surep', el=>{ P.surep = Math.max(0,parseFloat(el.value)||0); }, rebuild);
+  num('usi-prixkg', el=>{ P.prixKg = parseFloat(el.value)>=0 ? parseFloat(el.value) : null; }, ()=>renderUsinage(kind));
+  num('usi-taraud', el=>{ P.nbTaraud = Math.max(0,parseInt(el.value)||0); }, rebuild);
+  num('usi-posages', el=>{ P.posages = Math.max(1,parseInt(el.value)||1); }, rebuild);
+  num('usi-enlev', el=>{ P.tauxEnlev = Math.min(95,Math.max(0,parseFloat(el.value)||0)); }, rebuild);
+  num('usi-mrr', el=>{ P.mrr = Math.max(1,parseFloat(el.value)||USI_MRR[usiMatKey(P.matiere)]); }, rebuild);
+  num('usi-marge', el=>{ P.margePct = Math.max(0,parseFloat(el.value)||0); }, ()=>renderUsinage(kind));
+  document.querySelectorAll('[data-o]').forEach(inp=>{ inp.onchange = e=>{ const o = U.ops[+e.target.dataset.o], f = e.target.dataset.f; o[f] = (f==='op'||f==='poste') ? e.target.value : (parseFloat(e.target.value)||0); U.edited = true; renderUsinage(kind); }; });
+  document.querySelectorAll('[data-od]').forEach(b=>{ b.onclick = ()=>{ U.ops.splice(+b.dataset.od,1); renderUsinage(kind); }; });
+  document.getElementById('usi-add').onclick = ()=>{ U.ops.push({ op:'Nouvelle opération', poste:'', regl:0, tps:0, taux:P.tauxMachine }); renderUsinage(kind); };
+  document.getElementById('usi-reset').onclick = rebuild;
+  document.getElementById('usi-csv').onclick = ()=>{
+    const q = v=>`"${String(v==null?'':v).replace(/"/g,'""')}"`, rows = [['N°','Opération','Poste','Réglage (min)','Temps/pièce (min)','Taux (€/h)','Total lot (€)'].map(q).join(';')]
+      .concat(C.lignes.map((l,i)=>[(i+1)*10,l.op,l.poste,l.regl,l.tps,l.taux,l.total.toFixed(2)].map(q).join(';')))
+      .concat([['','Matière','','','','',C.matEur.toFixed(2)],['','Marge '+P.margePct+' %','','','','',C.marge.toFixed(2)],['','TOTAL HT (lot de '+C.qte+')','','','','',C.total.toFixed(2)],['','Prix pièce','','','','',C.piece.toFixed(2)]].map(r=>r.map(q).join(';')));
+    const a2 = document.createElement('a'); a2.href = URL.createObjectURL(new Blob(['\ufeff'+rows.join('\r\n')], { type:'text/csv;charset=utf-8' })); a2.download = 'gamme-'+kind+'-'+((P.ref||U.stepName||'piece').replace(/\.[^.]+$/,'').replace(/[^\w\-]+/g,'_'))+'.csv'; a2.click(); setTimeout(()=>URL.revokeObjectURL(a2.href),1000); };
+  document.getElementById('usi-file').onchange = async e=>{
+    const files = [...e.target.files]; if(!files.length) return; toast('Lecture en cours…');
+    try{
+      for(const f of files){
+        if(/\.(step|stp)$/i.test(f.name)){ U.a = stepUsinageAnalyse(await f.text()); U.stepName = f.name; if(!P.ref) P.ref = f.name.replace(/\.(step|stp)$/i,''); if(kind==='tournage' && !(U.a.turn&&U.a.turn.isTurned)) toast('Ce STEP ne ressemble pas à une pièce tournée — vérifie l\'onglet Fraisage.'); }
+        else if(/\.pdf$/i.test(f.name)){ const lib = await loadPdfJs(); U.pdf = usiPdfRead(await lpPdfLines(lib, await f.arrayBuffer())); U.pdfName = f.name; if(!P.ref) P.ref = f.name.replace(/\.pdf$/i,'');
+          if(U.pdf.matiere && mats.some(m=>usiMatKey(m.nom)===U.pdf.matiere)){ P.matiere = (mats.find(m=>usiMatKey(m.nom)===U.pdf.matiere)||{}).nom || P.matiere; P.prixKg = null; P.mrr = null; }
+          if(U.pdf.nbFiletages) P.nbTaraud = U.pdf.nbFiletages; }
+      }
+      U.ops = usiBuildOps(U); renderUsinage(kind); toast('Fichier lu — gamme pré-remplie');
+    }catch(err){ console.error(err); toast('Lecture impossible : '+err.message); }
+  };
+}
+function renderFraisage(){ renderUsinage('fraisage'); }
+function renderTournage(){ renderUsinage('tournage'); }
+
 function renderAero(){
   const view = document.getElementById('view'); const h = aero.head; const esc = escapeHtml;
   const sims = aero.qtys.filter(q=>q>0).map(aeroSim);
