@@ -455,6 +455,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
+   v8.1 (21/12) Cintrage : proposition corrigée d'après le suivi (temps corrigé + prix recalculé, et prix d'après les prix réels), comme pour le laser
    v8.0 (21/12) Suivi des cintrages : enregistrement du prix (estimé du devis + prix réel / vendu) en plus du temps ; colonnes ajoutées au tableau, CSV et JSON
    v7.9 (21/12) Cintrage : STEP, PDF et Excel / CSV acceptés (titre de l'onglet sans « STEP ») ; nouvel onglet « Suivi des cintrages » (base d'apprentissage : tube, angles, rayons, droites, temps estimé / réel ; export CSV et JSON) comme pour le laser
    v7.8 (21/12) Cintrage : import d'un tableau de coordonnées (Excel .xlsx/.xls, CSV, ou PDF texte) en plus du STEP et du plan PDF ; Ø/paroi lus dans le nom du fichier (ex. « 8x6 »)
@@ -486,7 +487,7 @@ let currentTab = 'inventaire';
    v5.2 (19/11) STEP : nombre de plis calculé (plis distincts, pièces cumulées) et affiché dans les résultats
    v5.1 (19/11) STEP à plusieurs pièces (sélection ou somme), épaisseur lue sur la face opposée, K par défaut 0,35 validé sur un plan CATIA
    v5.0 (19/11) Nouvel onglet Cintrage « Tube cintré (STEP) » (viewer 3D, points d'intersection, LRA, export Excel) ; Découpe laser : lecture STEP de tôle pliée avec calcul du développé (facteur K) */
-const APP_VERSION = '8.0';
+const APP_VERSION = '8.1';
 const APP_VERSION_DATE = '21/12/2026';
 
 /* ---------------------------------------------------------
@@ -3298,6 +3299,26 @@ function cintDevisCompute(m, raw){
   const tempsTotalMin = qte*(d.tempsDebit||0) + (d.reglageCintrage||0) + qte*nb*(d.tempsParCintre||0) + qte*(d.tempsNettoyage||0);
   return { qte, nb, LRA, parBarre, barres, prixM, matBrut, matTotal, lignes, sousTotal, margeEur, totalHt, prixPiece:totalHt/qte, tempsTotalMin, tranche:cintTranche(raw.OD||0) };
 }
+/* Proposition d'après le suivi des cintrages : (1) temps corrigé = temps estimé × rapport réel/estimé moyen ; le prix recalculé ne corrige que
+   la main-d'œuvre (débit, cintrage, nettoyage) ; (2) prix d'après le rapport prix réel / prix estimé des fiches où le prix réel est saisi. */
+function cintPriceRatio(od){
+  const valid = cintrageHist.filter(h=> h.prixEstimeHt>0 && h.prixReelHt>0);
+  const mean = arr => arr.reduce((s,h)=>s+h.prixReelHt/h.prixEstimeHt,0)/arr.length;
+  const same = valid.filter(h=> od>0 && Math.abs((h.odMm||0)-od)<=0.5);
+  if(same.length>=3) return { ratio: mean(same), n: same.length, scope: `Ø ${String(od).replace('.',',')} mm` };
+  if(valid.length>=3) return { ratio: mean(valid), n: valid.length, scope: 'tous les tubes' };
+  return null;
+}
+function cintProposal(dv, raw){
+  const T = cintLearnedRatio(raw.OD), P = cintPriceRatio(raw.OD), out = { T, P };
+  if(T){
+    const mo = dv.lignes.filter(l=>['DEBIT','CINTRAGE','NETTOYAGE'].includes(l.code)).reduce((a,l)=>a+l.total,0);
+    const sous = dv.sousTotal - mo + mo*T.ratio; out.tempsCorrMin = dv.tempsTotalMin*T.ratio; out.moCorr = mo*T.ratio; out.mo = mo;
+    out.prixTemps = sous*(1+(cintDevis.marge||0)); out.prixTempsPiece = out.prixTemps/dv.qte;
+  }
+  if(P){ out.prixSuivi = dv.totalHt*P.ratio; out.prixSuiviPiece = out.prixSuivi/dv.qte; }
+  return out;
+}
 function cintDevisCsv(dv, raw){
   const fr = n => (Math.round(n*100)/100).toFixed(2).replace('.',','), esc = v => `"${String(v==null?'':v).replace(/"/g,'""')}"`;
   const date = new Date().toLocaleDateString('fr-FR');
@@ -3577,6 +3598,11 @@ function renderCintrage(){
       </tbody>
     </table></div>
     <div style="font-size:12px;color:var(--ink-dim);margin:8px 0 12px;line-height:1.6;">Soit <b style="color:var(--ink);">${eur(dv.prixPiece)}</b> la pièce. Tube ${cintSecLabel(raw)} mm (tranche ${dv.tranche}) · LRA ${cintrageFmt(dv.LRA,1)} mm + chute → ${dv.parBarre>=1?dv.parBarre+' pièce(s) par barre':'plusieurs barres par pièce'}, ${dv.barres} barre(s) pour ${dv.qte} pièce(s). Temps total estimé : ${fmtMin(dv.tempsTotalMin)}. ${dv.prixM>0?'':'<b style="color:var(--danger);">Renseigne le prix du tube pour chiffrer la matière.</b> '}Les temps et taux par défaut sont indicatifs : à régler selon l'atelier.</div>
+    ${(()=>{ const pr = cintProposal(dv, raw); if(!pr.T && !pr.P) return `<div style="font-size:12px;color:var(--ink-dim);margin:4px 0 12px;">Enregistre au moins 3 cintrages réels (temps réel et/ou prix réel) dans le suivi pour obtenir une proposition corrigée.</div>`;
+      const fm = x=> Math.round(x)+' min'; const cards = [];
+      if(pr.T) cards.push(`<div class="result-card" style="text-align:center;"><div style="font-size:12px;color:var(--ink-dim);">Temps corrigé d'après ton suivi (×${pr.T.ratio.toFixed(2).replace('.',',')} · ${pr.T.n} cintrage${pr.T.n>1?'s':''} · ${escapeHtml(pr.T.scope)})</div><div style="font-family:var(--display);font-size:24px;margin-top:4px;">${fm(pr.tempsCorrMin)} <span style="font-size:13px;color:var(--ink-dim);">pour le lot (estimé : ${fm(dv.tempsTotalMin)})</span></div><div style="font-size:13px;margin-top:6px;">Prix recalculé : <b>${eur(pr.prixTemps)}</b> HT (${eur(pr.prixTempsPiece)} la pièce) · main-d'œuvre ${eur(pr.mo)} → ${eur(pr.moCorr)}</div></div>`);
+      if(pr.P) cards.push(`<div class="result-card" style="text-align:center;"><div style="font-size:12px;color:var(--ink-dim);">Prix d'après tes prix réels (×${pr.P.ratio.toFixed(2).replace('.',',')} · ${pr.P.n} cintrage${pr.P.n>1?'s':''} · ${escapeHtml(pr.P.scope)})</div><div style="font-family:var(--display);font-size:24px;margin-top:4px;">${eur(pr.prixSuivi)} <span style="font-size:13px;color:var(--ink-dim);">HT (devis : ${eur(dv.totalHt)})</span></div><div style="font-size:13px;margin-top:6px;">Soit <b>${eur(pr.prixSuiviPiece)}</b> la pièce</div></div>`);
+      return `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin:4px 0 14px;">${cards.join('')}</div><div style="font-size:12px;color:var(--ink-dim);margin:-6px 0 12px;">Proposition indicative : le devis ci-dessus et l'export CSV restent calculés avec tes paramètres.</div>`; })()}
     <div class="modal-actions" style="justify-content:flex-start;margin-top:0;"><button class="btn primary" id="cd-csv">Exporter le devis en CSV</button></div>
     <h3 style="font-family:var(--display);font-size:14px;letter-spacing:.3px;margin:22px 0 10px;color:var(--ink-dim);">Enregistrer dans le suivi des cintrages</h3>
     <div class="grid2">
@@ -3586,7 +3612,7 @@ function renderCintrage(){
     </div>
     <div style="font-size:12px;color:var(--ink-dim);margin:-4px 0 8px;">Le temps estimé (${Math.round(dv.tempsTotalMin)} min pour le lot) et le prix du devis (${eur(dv.totalHt)} HT) sont enregistrés avec la fiche ; renseigne le temps réel et/ou le prix réel maintenant ou plus tard dans le suivi.</div>
     <div class="modal-actions" style="justify-content:flex-start;margin-top:0;"><button class="btn primary" id="cih-save">Enregistrer dans le suivi</button> <button class="btn" id="cih-open">Ouvrir le suivi des cintrages</button></div>
-    ${(()=>{ const L = cintLearnedRatio(raw.OD); return L ? `<div style="font-size:12px;color:var(--ink-dim);margin-top:8px;">Apprentissage : sur ${L.n} cintrage${L.n>1?'s':''} (${escapeHtml(L.scope)}), le temps réel vaut en moyenne <b style="color:var(--ink);">×${L.ratio.toFixed(2).replace('.',',')}</b> le temps estimé → temps corrigé ≈ ${Math.round(dv.tempsTotalMin*L.ratio)} min pour ce lot (indicatif, non appliqué au prix).</div>` : `<div style="font-size:12px;color:var(--ink-dim);margin-top:8px;">${cintrageHist.length} cintrage${cintrageHist.length>1?'s':''} enregistré${cintrageHist.length>1?'s':''} — la correction apprise apparaîtra dès 3 cintrages avec un temps réel.</div>`; })()}`;
+    <div style="font-size:12px;color:var(--ink-dim);margin-top:8px;">${cintrageHist.length} cintrage${cintrageHist.length>1?'s':''} enregistré${cintrageHist.length>1?'s':''} — la proposition corrigée apparaît dès 3 cintrages avec un temps réel ou un prix réel.</div>`;
     })()}` : ''}
   `;
 
