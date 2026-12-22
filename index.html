@@ -460,6 +460,7 @@ let currentTab = 'inventaire';
    v4.9 (13/11) Devis laser : surface réelle du contour, emprise des arcs corrigée, détail de la ligne matière, taux laser 150 €/h ; Imbrication : retrait de pièces, plusieurs fichiers, tôles supplémentaires automatiques
    v5.8 (26/11) Nouvel onglet Développé du STEP : viewer, export DXF (COUPE / PLIS / TEXTE), bibliothèque des développés enregistrés
    v5.7 (26/11) Nouvel onglet Tôlerie aéronautique : relecture des gammes Clipper (PDF), gamme modifiable, simulation par quantité, export Excel
+   v8.4 (22/12) STEP : arêtes enveloppées dans SURFACE_CURVE (export Open CASCADE) maintenant lues, plis détectés
    v8.3 (21/12) Tournage : profil saisi à la main (plans PDF vectoriels sans texte) + plan « guide broche » reconnu et gamme détaillée
    v8.2 (21/12) nouveau répertoire Usinage : onglets Fraisage et Tournage, lecture du STEP et du plan PDF, gamme de fabrication chiffrée (temps, taux, matière, marge, export CSV)
    v8.1 (21/12) Cintrage : proposition corrigée d'après le suivi (temps corrigé + prix recalculé, et prix d'après les prix réels), comme pour le laser
@@ -494,8 +495,8 @@ let currentTab = 'inventaire';
    v5.2 (19/11) STEP : nombre de plis calculé (plis distincts, pièces cumulées) et affiché dans les résultats
    v5.1 (19/11) STEP à plusieurs pièces (sélection ou somme), épaisseur lue sur la face opposée, K par défaut 0,35 validé sur un plan CATIA
    v5.0 (19/11) Nouvel onglet Cintrage « Tube cintré (STEP) » (viewer 3D, points d'intersection, LRA, export Excel) ; Découpe laser : lecture STEP de tôle pliée avec calcul du développé (facteur K) */
-const APP_VERSION = '8.3';
-const APP_VERSION_DATE = '21/12/2026';
+const APP_VERSION = '8.4';
+const APP_VERSION_DATE = '22/12/2026';
 
 /* ---------------------------------------------------------
    🔧 CONFIGURATION — collez ici les valeurs de votre projet Firebase
@@ -4128,7 +4129,8 @@ function stepSheetParse(text){
   function edgeInfo(id){ // points de v1 vers v2 le long de la courbe + longueur + type
     if(edgeCache[id]) return edgeCache[id];
     const e = E[id]; const r = refs(e.args);
-    const p1 = vertexPt(r[0]), p2 = vertexPt(r[1]); const cv = E[r[2]]; const sense = flagT(e.args);
+    const p1 = vertexPt(r[0]), p2 = vertexPt(r[1]); let cv = E[r[2]]; const sense = flagT(e.args);
+    for(let k=0; cv && /^(SURFACE_CURVE|SEAM_CURVE|INTERSECTION_CURVE|BOUNDED_SURFACE_CURVE)$/.test(cv.type) && k<3; k++) cv = E[refs(cv.args)[0]]; // courbe 3D enveloppée (export Open CASCADE, etc.)
     let pts = [p1,p2], type = 'OTHER', len = null;
     if(cv && cv.type==='LINE'){ type='LINE'; len = v3.len(v3.sub(p2,p1)); }
     else if(cv && cv.type==='CIRCLE'){
